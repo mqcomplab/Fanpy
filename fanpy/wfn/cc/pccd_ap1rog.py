@@ -6,6 +6,151 @@ from fanpy.wfn.cc.base import BaseCC
 from fanpy.wfn.ci.base import CIWavefunction
 
 
+def _apply_seniority_filter(s_type, ind_exops, nspatial, indices_multi, occ_indices):
+    """Drop rows of `indices_multi`, which product of elementary excitation operators
+    violates the seniority condition implied by `s_type`. Mutates in place.
+
+    exops : list of list of int
+        Excitation operators given as lists of ints. The first half of indices correspond to
+        indices to be annihilated, the second half correspond to indices to be created.    
+    s_type : str
+        Option indicating how the single excitations are allowed to affect the seniority
+        of the occupied and/or virtual spaces.
+        free: no restrictions imposed.
+        sen-o: single excitations must break an occupied pair.
+               (only excite from spin-orbital i if its complement is occupied)
+        sen-v: single excitations cannot form a pair.
+                (only excite to a virtual spin-orbital a if its complement is empty)
+        sen-ov: single excitations must break an occupied pair and cannot form extra pairs
+                (only excite from spin-orbital i if its complement is occupied and only excite to a virtual spin-orbital a if its complement is empty)
+    """
+    if s_type == "free":
+        return
+
+    if s_type == "sen-o":
+        for exc_order in indices_multi:
+            indices_sign = indices_multi[exc_order]
+            selected_rows = []
+            for row_ind, row in enumerate(indices_sign):
+                trash = set()
+                skip_row = False
+                for exop in (ind_exops[i] for i in row[:-1]):
+                    if len(exop) == 2:
+                        if exop[0] in trash:
+                            skip_row = True
+                            break
+                        if exop[0] < nspatial:
+                            if exop[0] + nspatial not in occ_indices:
+                                skip_row = True
+                                break
+                            trash.add(exop[0])
+                            trash.add(exop[0] + nspatial)
+                        if exop[0] >= nspatial:
+                            if exop[0] - nspatial not in occ_indices:
+                                skip_row = True
+                                break
+                            trash.add(exop[0])
+                            trash.add(exop[0] - nspatial)
+                    else:
+                        for j in exop[: len(exop) // 2]:
+                            if j in trash:
+                                skip_row = True
+                                break
+                            trash.add(j)
+                        if skip_row:
+                            break
+                if not skip_row:
+                    selected_rows.append(row_ind)
+            indices_multi[exc_order] = indices_sign[selected_rows]
+
+    elif s_type == "sen-v":
+        for exc_order in indices_multi:
+            indices_sign = indices_multi[exc_order]
+            selected_rows = []
+            for row_ind, row in enumerate(indices_sign):
+                trash = set()
+                skip_row = False
+                for exop in (ind_exops[i] for i in row[:-1]):
+                    if len(exop) == 2:
+                        if exop[1] in trash:
+                            skip_row = True
+                            break
+                        if exop[1] < nspatial:
+                            if exop[1] + nspatial in occ_indices:
+                                skip_row = True
+                                break
+                            trash.add(exop[1])
+                            trash.add(exop[1] + nspatial)
+                        if exop[1] >= nspatial:
+                            if exop[1] - nspatial in occ_indices:
+                                skip_row = True
+                                break
+                            trash.add(exop[1])
+                            trash.add(exop[1] - nspatial)
+                    else:
+                        for j in exop[len(exop) // 2 :]:
+                            if j in trash:
+                                skip_row = True
+                                break
+                            trash.add(j)
+                        if skip_row:
+                            break
+                if not skip_row:
+                    selected_rows.append(row_ind)
+            indices_multi[exc_order] = indices_sign[selected_rows]
+
+    elif s_type == "sen-ov":
+        for exc_order in indices_multi:
+            indices_sign = indices_multi[exc_order]
+            selected_rows = []
+            for row_ind, row in enumerate(indices_sign):
+                trash = set()
+                skip_row = False
+                for exop in (ind_exops[i] for i in row[:-1]):
+                    if len(exop) == 2:
+                        if exop[0] in trash or exop[1] in trash:
+                            skip_row = True
+                            break
+                        if exop[0] < nspatial:
+                            if exop[0] + nspatial not in occ_indices:
+                                skip_row = True
+                                break
+                            trash.add(exop[0])
+                            trash.add(exop[0] + nspatial)
+                        if exop[0] >= nspatial:
+                            if exop[0] - nspatial not in occ_indices:
+                                skip_row = True
+                                break
+                            trash.add(exop[0])
+                            trash.add(exop[0] - nspatial)
+                        if exop[1] < nspatial:
+                            if exop[1] + nspatial in occ_indices:
+                                skip_row = True
+                                break
+                            trash.add(exop[1])
+                            trash.add(exop[1] + nspatial)
+                        if exop[1] >= nspatial:
+                            if exop[1] - nspatial in occ_indices:
+                                skip_row = True
+                                break
+                            trash.add(exop[1])
+                            trash.add(exop[1] - nspatial)
+                    else:
+                        for j in exop:
+                            if j in trash:
+                                skip_row = True
+                                break
+                            trash.add(j)
+                        if skip_row:
+                            break
+                if not skip_row:
+                    selected_rows.append(row_ind)
+            indices_multi[exc_order] = indices_sign[selected_rows]
+
+    else:
+        raise ValueError("Invalid s_type: {}".format(s_type))
+
+
 class PCCD(BaseCC):
     r"""Pair coupled-cluster doubles (pCCD/AP1roG) wavefunction.
 
@@ -55,77 +200,6 @@ class PCCD(BaseCC):
         dictionary, the keys are tuples with the indices of annihilation and creation
         operators, and the values are the excitation operators that allow to excite from the
         annihilation to the creation operators.
-    s_type : str
-        Option indicating how the single excitations are allowed to affect the seniority
-        of the occupied and/or virtual spaces.
-        free: no restrictions imposed.
-        sen-o: single excitations must break an occupied pair.
-               (only excite from spin-orbital i if its complement is occupied)
-        sen-v: single excitations cannot form a pair.
-                (only excite to a virtual spin-orbital a if its complement is empty)
-        sen-ov: single excitations must break an occupied pair and cannot form extra pairs
-                (only excite from spin-orbital i if its complement is occupied and only excite to a virtual spin-orbital a if its complement is empty)
-
-
-    Properties
-    ----------
-    nparams : int
-        Number of parameters.
-    nspatial : int
-        Number of spatial orbitals
-    param_shape : tuple of int
-        Shape of the parameters.
-    spin : int
-        Spin of the wavefunction.
-    seniority : int
-        Seniority of the wavefunction.
-    template_params : np.ndarray
-        Default parameters of the wavefunction.
-    nexops : int
-        Number of excitation operators.
-    nranks : int
-        Number of allowed ranks.
-
-    Methods
-    -------
-    __init__(self, nelec, nspin, memory=None, ngem=None, orbpairs=None, params=None)
-        Initialize the wavefunction.
-    assign_nelec(self, nelec)
-        Assign the number of electrons.
-    assign_nspin(self, nspin)
-        Assign the number of spin orbitals.
-    assign_dtype(self, dtype)
-        Assign the data type of the parameters.
-    assign_memory(self, memory=None)
-        Assign memory available for the wavefunction.
-    assign_ranks(self, ranks=None)
-        Assign the allowed excitation ranks.
-    assign_exops(self, exops=None)
-        Assign the allowed excitation operators.
-    assign_refwfn(self, refwfn=None)
-        Assign the reference wavefunction.
-    assign_params(self, params=None, add_noise=False)
-        Assign the parameters of the CC wavefunction.
-    assign_s_type(self, s_type):
-        Assign the option of seniority-breaking condition used for single excitations.
-    get_ind(self, exop) : int
-        Return the parameter index that corresponds to a given excitation operator.
-    get_exop(self, ind) : list of int
-        Return the excitation operator that corresponds to a given parameter index.
-    product_amplitudes(self, inds, deriv=None) : float
-        Return the product of the CC amplitudes of the coefficients corresponding to
-        the given indices.
-    load_cache(self)
-        Load the functions whose values will be cached.
-    clear_cache(self)
-        Clear the cache.
-    get_overlap(self, sd, deriv=None) : float
-        Return the overlap of the wavefunction with a Slater determinant.
-    generate_possible_exops(self, a_inds, c_inds):
-        Assign the excitation operators that can excite from the given indices to be annihilated
-        to the given indices to be created.
-    _olp_double_derivative(self, sd): int
-        Returns double derivative of overlap for a given sd
 
     References
     ----------
@@ -138,8 +212,13 @@ class PCCD(BaseCC):
     .. [2] P. B. Gaikwad, T. D. Kim, M. Richer, R. A. Lokhande, G. Sánchez-Díaz,
            P. A. Limacher, P. W. Ayers and R. A. Miranda-Quintana, "Coupled-cluster-inspired 
            geminal wavefunctions," *J. Chem. Phys.* **160**, 144108 (2024).
-           https://doi.org/10.1063/5.0196561
+           https://doi.org/10.1063/5.0202035
     """
+
+    #: Reproduce the reference implementation's derivative filtering, which ignores
+    #: `s_type` and always applies the "sen-o" rule. Set to False to make the
+    #: derivative honour `s_type`. Only matters when s_type != "sen-o".
+    legacy_deriv_filter = True
 
     def __init__(
         self,
@@ -154,87 +233,81 @@ class PCCD(BaseCC):
         refresh_exops=None,
         s_type="sen-o",
     ):
-        """Initialize the wavefunction.
-
-        Parameters
-        ----------
-        nelec : int
-            Number of electrons.
-        nspin : int
-            Number of spin orbitals.
-        dtype : {float, complex, np.float64, np.complex128, None}
-            Numpy data type.
-            Default is `np.float64`.
-        memory : {float, int, str, None}
-            Memory available for the wavefunction.
-            Default does not limit memory usage (i.e. infinite).
-        ranks : {int, list of int, None}
-            Ranks of the excitation operators (in increasing order).
-            If int is provided, it takes all the ranks lower than that.
-            Default is None, which is equivalent to taking ranks=self.nelec.
-        indices : {list of list of ints, None}
-            List of lists containing the indices ot the spin-orbitals to annihilate and create.
-            The first sub-list contains indices of orbitals to annihilate.
-            The second sub-list contains indices of orbitals to create.
-            Default generates all possible indices according to the given ranks.
-        refwfn: {int, None}
-            Reference wavefunction upon which the CC operator will act.
-        params : {np.ndarray, BaseCC, None}
-            1-vector of CC amplitudes.
-        exop_combinations : dict
-            dictionary, the keys are tuples with the indices of annihilation and creation
-            operators, and the values are the excitation operators that allow to excite from the
-            annihilation to the creation operators.
-
-        """
         # indices are used for assign_exops, without any modification 
         # we can pass it here to BaseCC as assign_exops gets overwritten by PCCD and its child classes
+        self._init_caches()
         super().__init__(
-            nelec, nspin, memory=memory, params=params, exop_combinations=exop_combinations, indices=indices, refresh_exops=refresh_exops
+            nelec,
+            nspin,
+            memory=memory,
+            params=params,
+            exop_combinations=exop_combinations,
+            indices=indices,
+            refresh_exops=refresh_exops,
         )
         self.assign_s_type(s_type=s_type)
         self.assign_ranks(ranks=ranks)
         self.assign_refwfn(refwfn=refwfn)
 
-        # mapping from indices to exops
+        # mapping from parameter indices to excitation operators
         self.ind_exops = sorted(self.exops.keys(), key=lambda x: self.exops[x])
 
-    def assign_nelec(self, nelec):
-        """Assign the number of electrons.
+    # ------------------------------------------------------------------
+    # cache management
+    # ------------------------------------------------------------------
+    def _init_caches(self):
+        self._filtered_ref_basis = set()   # keys filtered under occ_indices(sd2)
+        self._filtered_sd1_basis = set()   # keys filtered under occ_indices(sd1)
+        self._olp_cache = {}
+        self._olp_deriv_cache = {}
 
-        Parameters
-        ----------
-        nelec : int
-            Number of electrons.
+    def clear_filter_cache(self):
+        """Forget which excitation have already been seniority-filtered.
 
-        Raises
-        ------
-        TypeError
-            If number of electrons is not an integer.
-        ValueError
-            If number of electrons is not a positive number.
-            If number of electrons is odd.
-
+        Called automatically when the reference changes or when `exop_combinations`
+        is discarded. Call manually only if you mutate wavefunction state through a
+        path this class doesn't intercept.
         """
+        self._filtered_ref_basis.clear()
+        self._filtered_sd1_basis.clear()
+
+    def clear_overlap_cache(self):
+        """Invalidate memoized overlaps. Called automatically whenever the
+        parameters or the reference change."""
+        self._olp_cache = {}
+        self._olp_deriv_cache = {}
+
+    def assign_params(self, *args, **kwargs):
+        super().assign_params(*args, **kwargs)
+        self.clear_overlap_cache()
+
+    def clear_cache(self, *args, **kwargs):
+        # BaseCC's own invalidation hook; some call sites use it instead of
+        # assign_params.
+        super().clear_cache(*args, **kwargs)
+        self.clear_overlap_cache()
+
+    def generate_possible_exops(self, a_inds, c_inds):
+        # BaseCC may discard exop_combinations wholesale (refresh_exops). If it
+        # does, previously filtered keys come back unfiltered, so the filter cache
+        # must be dropped at the same moment.
+        n_before = len(self.exop_combinations)
+        result = super().generate_possible_exops(a_inds, c_inds)
+        if len(self.exop_combinations) < n_before:
+            self.clear_filter_cache()
+        return result
+
+    # ------------------------------------------------------------------
+    # assignment methods (carried over from the reference implementation)
+    # ------------------------------------------------------------------
+    def assign_nelec(self, nelec):
+        """Assign the number of electrons. Must be even."""
         super().assign_nelec(nelec)
         if self.nelec % 2 != 0:
             raise ValueError("Odd number of electrons is not supported")
 
     def assign_ranks(self, ranks=None):
-        """Assign the ranks of the excitation operators.
-
-        Parameters
-        ----------
-        ranks : None
-            Ranks of the allowed excitation operators. Set by default to [2].
-
-        Raises
-        ------
-        ValueError
-            If a value that is not the default is provided.
-            If the maximum rank is greater than the number of electrons.
-
-        """
+        """Assign the ranks of the excitation operators. Only rank 2 is allowed."""
         if ranks is not None:
             raise ValueError("Only the default, rank = 2, is allowed")
         if self.nelec <= 1:
@@ -242,69 +315,34 @@ class PCCD(BaseCC):
         self.ranks = [2]
 
     def assign_exops(self, indices=None):
-        """Assign the excitation operators that will be used to construct the CC operator.
+        """Assign the pair-double excitation operators [i, i_bar, a, a_bar].
 
-        Parameters
-        ----------
-        indices : None
-            The allowed excitation operators are solely defined by the occupied and virtual
-            orbitals of the given reference Slater determinant.
-
-        Raises
-        ------
-        TypeError
-            If `indices` is not None.
-
-        Notes
-        -----
-        The excitation operators are given as a list of lists of ints.
-        Each sub-list corresponds to an excitation operator.
-        In each sub-list, the first half of indices corresponds to the indices of the
-        spin-orbitals to annihilate, and the second half corresponds to the indices of the
-        spin-orbitals to create.
-        [a1, a2, ..., aN, c1, c2, ..., cN]
-
-        # For pCCD: Pair excitations only; no single excitations are generated.
-        # Consequently, s_type-based seniority filtering is inactive for
-        # the standard PCCD excitation space.
-
+        No single excitations are generated, so the `s_type` filtering is dormant
+        for the standard pCCD excitation space.
         """
         if indices is not None:
             raise TypeError(
                 "Only the excitation operators constructed by default from "
                 "the given reference Slater determinant are allowed"
             )
-        else:
-            exops = {}
-            counter = 0
-            ex_from = slater.occ_indices(self.refwfn)
-            ex_to = [i for i in range(self.nspin) if i not in ex_from]
-            for occ_alpha in ex_from[: len(ex_from) // 2]:
-                for virt_alpha in ex_to[: len(ex_to) // 2]:
-                    exop = [occ_alpha, occ_alpha + self.nspatial, virt_alpha, virt_alpha + self.nspatial]
-                    exops[tuple(exop)] = counter
-                    counter += 1
-            self.exops = exops
+        exops = {}
+        counter = 0
+        ex_from = slater.occ_indices(self.refwfn)
+        ex_to = [i for i in range(self.nspin) if i not in ex_from]
+        for occ_alpha in ex_from[: len(ex_from) // 2]:
+            for virt_alpha in ex_to[: len(ex_to) // 2]:
+                exop = [
+                    occ_alpha,
+                    occ_alpha + self.nspatial,
+                    virt_alpha,
+                    virt_alpha + self.nspatial,
+                ]
+                exops[tuple(exop)] = counter
+                counter += 1
+        self.exops = exops
 
     def assign_refwfn(self, refwfn=None):
-        """Assign the reference wavefunction upon which the CC operator will act.
-
-        Parameters
-        ----------
-        refwfn: {int, None}
-            Seniority 0 wavefunction that will be modified by the CC operator.
-            Default is the ground-state Slater determinant.
-
-        Raises
-        ------
-        TypeError
-            If refwfn is not a int instance.
-        ValueError
-            If refwfn does not have the right number of electrons.
-            If refwfn does not have the right number of spin orbitals.
-            If refwfn is not a seniority-0 wavefunction.
-
-        """
+        """Assign the seniority-0 reference determinant the CC operator acts on."""
         if refwfn is None:
             self.refwfn = slater.ground(nocc=self.nelec, norbs=self.nspin)
         else:
@@ -313,550 +351,193 @@ class PCCD(BaseCC):
             if slater.total_occ(refwfn) != self.nelec:
                 raise ValueError("refwfn must have {} electrons".format(self.nelec))
             if not all(
-                [i + self.nspatial in slater.occ_indices(refwfn) for i in slater.occ_indices(refwfn)[: self.nelec // 2]]
+                [
+                    i + self.nspatial in slater.occ_indices(refwfn)
+                    for i in slater.occ_indices(refwfn)[: self.nelec // 2]
+                ]
                 + [
                     i - self.nspatial in slater.occ_indices(refwfn)
                     for i in slater.occ_indices(refwfn)[self.nelec // 2 :]
                 ]
             ):
                 raise ValueError("refwfn must be a seniority-0 wavefuntion")
-            # TODO: check that refwfn has the right number of spin-orbs
             self.refwfn = refwfn
 
+        # a new reference invalidates both caches: the filter keys were derived
+        # against the old reference, and every stored overlap was computed from it.
+        self.clear_filter_cache()
+        self.clear_overlap_cache()
+
     def assign_s_type(self, s_type):
-        """Assign the seniority option for single excitations.
-        Notes
-        -----
-        For doubles-only wavefunctions, these seniority restrictions
-        do not affect the overlap evaluation because the excitation operator
-        space contains only pair-double excitations and no singles.
-        The restrictions become relevant only when single excitations are
-        included in the excitation operator space.
+        """Assign the seniority-breaking condition used for single excitations.
 
-        Parameters
-        ----------
-        s_type : str
-        Option indicating how the single excitations are allowed to affect the seniority
-        of the occupied and/or virtual spaces.
-        free: no restrictions imposed.
-        sen-o: single excitations must break an occupied pair.
-               (only excite from spin-orbital i if its complement is occupied)
-        sen-v: single excitations cannot form a pair.
-                (only excite to a virtual spin-orbital a if its complement is empty)
-        sen-ov: single excitations must break an occupied pair and cannot form extra pairs.
-                (only excite from spin-orbital i if its complement is occupied AND
-                only excite to a virtual spin-orbital a if its complement is empty)
-        Raises
-        ------
-        ValueError
-            If s_type is none of 'free', 'sen-o', 'sen-v', 'sen-ov'.
+        free   : no restrictions imposed.
+        sen-o  : single excitations must break an occupied pair.
+        sen-v  : single excitations cannot form a virtual pair.
+        sen-ov : both.
 
+        For doubles-only wavefunctions these restrictions do not affect the overlap,
+        since the excitation space contains no singles.
         """
-        allowed = ["free", "sen-o", "sen-v", "sen-ov"]
-
-        if s_type not in allowed:
+        if s_type not in ["free", "sen-o", "sen-v", "sen-ov"]:
             raise ValueError("Invalid s_type")
-
         self.s_type = s_type
+        self.clear_filter_cache()
+        self.clear_overlap_cache()
 
+    # ------------------------------------------------------------------
+    # overlaps
+    # ------------------------------------------------------------------
     def _olp(self, sd):
-        r"""Calculate the matrix element of the CC operator between the Slater determinants.
+        r"""Matrix element of the CC operator between `sd` and the reference.
 
         .. math::
 
-        \[\left\langle  {{m}_{1}}
-        \right|\prod\limits_{u,v}{\left( 1+t_{u}^{v}\hat{\tau }_{u}^{v} \right)}
-        \left| {{m}_{2}} \right\rangle \]
-
-        Parameters
-        ----------
-        sd1 : int
-            Occupation vector of the left Slater determinant given as a bitstring.
-        sd2 : int
-            Occupation vector of the right Slater determinant given as a bitstring.
-
-        Returns
-        -------
-        olp : {float, complex}
-            Matrix element of the CC operator between the given Slater determinant.
-
+            \left\langle m_1 \right| \prod_{u,v}
+            \left( 1 + t_u^v \hat{\tau}_u^v \right) \left| m_2 \right\rangle
         """
+        if sd in self._olp_cache:
+            return self._olp_cache[sd]
 
         def temp_olp(sd1, sd2):
             if sd1 == sd2:
                 return 1.0
+            # indices of the annihilation (a_inds) and creation (c_inds) operators
+            # that turn sd2 into sd1
             c_inds, a_inds = slater.diff_orbs(sd1, sd2)
             if isinstance(a_inds, np.ndarray):
                 a_inds = a_inds.tolist()
             if isinstance(c_inds, np.ndarray):
                 c_inds = c_inds.tolist()
-            # NOTE: Indices of the annihilation (a_inds) and creation (c_inds) operators
-            # that need to be applied to sd2 to turn it into sd1
 
-            # get sign
             sign = slater.sign_excite(sd2, a_inds, c_inds)
 
-            val = 0.0
-            if tuple(a_inds + c_inds) not in self.exop_combinations:
+            key = tuple(a_inds + c_inds)
+            if key not in self.exop_combinations:
                 self.generate_possible_exops(a_inds, c_inds)
+            indices_multi = self.exop_combinations[key]
 
-            # FIXME: sometimes exop contains virtual orbitals in annihilators may need to explicitly
-            # excite
-            indices_multi = self.exop_combinations[tuple(a_inds + c_inds)]
-            # FIXME: filter out rows whose excitation operators does not have annihilator that is
-            # doubly occupied
-            occ_indices = set(slater.occ_indices(sd2))
-        
-            # ------------------------------------------------------------------------------       
-            # NOTE:
-            # The seniority filtering options (s_type = "sen-o", "sen-v", "sen-ov")
-            # only affect excitation operators that contain single excitations
-            # (i.e. len(exop) == 2).
-            #
-            # Pure PCCD/AP1roG defines only pair-double excitation operators:
-            #     [i, i_bar, a, a_bar]
-            # which have len(exop) == 4 and automatically preserve seniority.
-            #
-            # Therefore, for standard PCCD wavefunctions, the s_type logic is
-            # effectively dormant unless single excitations are introduced into
-            # the excitation operator space.
-            # ------------------------------------------------------------------------------
+            if self.s_type != "free" and key not in self._filtered_ref_basis:
+                _apply_seniority_filter(
+                    self.s_type,
+                    self.ind_exops,
+                    self.nspatial,
+                    indices_multi,
+                    set(slater.occ_indices(sd2)),
+                )
+                self._filtered_ref_basis.add(key)
 
-            # "Break occupied pairs"
-            if self.s_type == "sen-o":
-                for exc_order in indices_multi:
-                    indices_sign = indices_multi[exc_order]
-                    selected_rows = []
-                    for row_ind, row in enumerate(indices_sign):
-                        # occupied orbitals but have its spin composite also occupied
-                        # AND its composite CANNOT participate in other excitation operators
-                        trash = set([])
-                        skip_row = False
-                        for exop in (self.ind_exops[i] for i in row[:-1]):
-                            if len(exop) == 2:
-                                if exop[0] in trash:
-                                    # skip
-                                    skip_row = True
-                                    break
-                                if exop[0] < self.nspatial:
-                                    if exop[0] + self.nspatial not in occ_indices:
-                                        # skip
-                                        skip_row = True
-                                        break
-                                    else:
-                                        # add to trash
-                                        trash.add(exop[0])
-                                        trash.add(exop[0] + self.nspatial)
-                                if exop[0] >= self.nspatial:
-                                    if exop[0] - self.nspatial not in occ_indices:
-                                        # skip
-                                        skip_row = True
-                                        break
-                                    else:
-                                        # add to trash
-                                        trash.add(exop[0])
-                                        trash.add(exop[0] - self.nspatial)
-                            # FIXME: not sure
-                            else:
-                                for j in exop[: len(exop) // 2]:
-                                    if j in trash:
-                                        # skip
-                                        skip_row = True
-                                        break
-                                    else:
-                                        trash.add(j)
-                                if skip_row:
-                                    break
-
-                        if not skip_row:
-                            selected_rows.append(row_ind)
-                    indices_multi[exc_order] = indices_sign[selected_rows]
-                    # FIXME:
-                    # print(selected_rows)
-                    # print(indices_multi[exc_order])
-            # "Don't form virtual pairs"
-            elif self.s_type == "sen-v":
-                for exc_order in indices_multi:
-                    indices_sign = indices_multi[exc_order]
-                    selected_rows = []
-                    for row_ind, row in enumerate(indices_sign):
-                        # occupied orbitals but have its spin composite also occupied
-                        # AND its composite CANNOT participate in other excitation operators
-                        trash = set([])
-                        skip_row = False
-                        for exop in (self.ind_exops[i] for i in row[:-1]):
-                            if len(exop) == 2:
-                                if exop[1] in trash:
-                                    # skip
-                                    skip_row = True
-                                    break
-                                if exop[1] < self.nspatial:
-                                    if exop[1] + self.nspatial in occ_indices:
-                                        # skip
-                                        skip_row = True
-                                        break
-                                    else:
-                                        # add to trash
-                                        trash.add(exop[1])
-                                        trash.add(exop[1] + self.nspatial)
-                                if exop[1] >= self.nspatial:
-                                    if exop[1] - self.nspatial in occ_indices:
-                                        # skip
-                                        skip_row = True
-                                        break
-                                    else:
-                                        # add to trash
-                                        trash.add(exop[1])
-                                        trash.add(exop[1] - self.nspatial)
-                            # FIXME: not sure
-                            else:
-                                for j in exop[len(exop) // 2 :]:
-                                    if j in trash:
-                                        # skip
-                                        skip_row = True
-                                        break
-                                    else:
-                                        trash.add(j)
-                                if skip_row:
-                                    break
-
-                        if not skip_row:
-                            selected_rows.append(row_ind)
-
-                    indices_multi[exc_order] = indices_sign[selected_rows]
-                    # FIXME:
-                    # print(selected_rows)
-                    # print(indices_multi[exc_order])
-            # "Break occupied pairs AND don't form virtual pairs"
-            elif self.s_type == "sen-ov":
-                for exc_order in indices_multi:
-                    indices_sign = indices_multi[exc_order]
-                    selected_rows = []
-                    for row_ind, row in enumerate(indices_sign):
-                        # occupied orbitals but have its spin composite also occupied
-                        # AND its composite CANNOT participate in other excitation operators
-                        trash = set([])
-                        skip_row = False
-                        for exop in (self.ind_exops[i] for i in row[:-1]):
-                            if len(exop) == 2:
-                                if exop[0] in trash or exop[1] in trash:
-                                    # skip
-                                    skip_row = True
-                                    break
-                                if exop[0] < self.nspatial:
-                                    if exop[0] + self.nspatial not in occ_indices:
-                                        # skip
-                                        skip_row = True
-                                        break
-                                    else:
-                                        # add to trash
-                                        trash.add(exop[0])
-                                        trash.add(exop[0] + self.nspatial)
-                                if exop[0] >= self.nspatial:
-                                    if exop[0] - self.nspatial not in occ_indices:
-                                        # skip
-                                        skip_row = True
-                                        break
-                                    else:
-                                        # add to trash
-                                        trash.add(exop[0])
-                                        trash.add(exop[0] - self.nspatial)
-                                if exop[1] < self.nspatial:
-                                    if exop[1] + self.nspatial in occ_indices:
-                                        # skip
-                                        skip_row = True
-                                        break
-                                    else:
-                                        # add to trash
-                                        trash.add(exop[1])
-                                        trash.add(exop[1] + self.nspatial)
-                                if exop[1] >= self.nspatial:
-                                    if exop[1] - self.nspatial in occ_indices:
-                                        # skip
-                                        skip_row = True
-                                        break
-                                    else:
-                                        # add to trash
-                                        trash.add(exop[1])
-                                        trash.add(exop[1] - self.nspatial)
-                            # FIXME: not sure
-                            else:
-                                for j in exop:
-                                    if j in trash:
-                                        # skip
-                                        skip_row = True
-                                        break
-                                    else:
-                                        trash.add(j)
-                                if skip_row:
-                                    break
-
-                        if not skip_row:
-                            selected_rows.append(row_ind)
-
-                    indices_multi[exc_order] = indices_sign[selected_rows]
-                    # FIXME:
-                    # print(selected_rows)
-                    # print(indices_multi[exc_order])
-
-            amplitudes = self.product_amplitudes_multi(indices_multi)
-            # print(amplitudes)
-            val = sign * amplitudes
-            return val
+            return sign * self.product_amplitudes_multi(indices_multi)
 
         if isinstance(self.refwfn, CIWavefunction):
-            val = 0
+            val = 0.0
             for refsd in self.refwfn.sd_vec:
                 val += temp_olp(sd, refsd) * self.refwfn.get_overlap(refsd)
-            return val
         else:
-            return temp_olp(sd, self.refwfn)
+            val = temp_olp(sd, self.refwfn)
+
+        self._olp_cache[sd] = val
+        return val
 
     def _olp_deriv(self, sd):
-        """Calculate the derivative of the overlap with the Slater determinant.
+        """Derivative of the overlap with `sd` with respect to each amplitude."""
+        if sd in self._olp_deriv_cache:
+            # hand out a copy: the caller must never be able to corrupt the cache
+            return self._olp_deriv_cache[sd].copy()
 
-        Parameters
-        ----------
-        sd1 : int
-            Occupation vector of the left Slater determinant given as a bitstring.
-        sd2 : int
-            Occupation vector of the right Slater determinant given as a bitstring.
-
-        Returns
-        -------
-        olp : {float, complex}
-            Derivative of the overlap with respect to the given parameter.
-
-        """
+        s_type = "sen-o" if self.legacy_deriv_filter else self.s_type
 
         def temp_olp(sd1, sd2):
             if sd1 == sd2:
                 return np.zeros(self.nparams)
-            # FIXME: this should definitely be vectorized
             c_inds, a_inds = slater.diff_orbs(sd1, sd2)
             if isinstance(a_inds, np.ndarray):
                 a_inds = a_inds.tolist()
             if isinstance(c_inds, np.ndarray):
                 c_inds = c_inds.tolist()
-            # NOTE: Indices of the annihilation (a_inds) and creation (c_inds) operators
-            # that need to be applied to sd2 to turn it into sd1
 
-            # get sign
             sign = slater.sign_excite(sd2, a_inds, c_inds)
 
-            val = np.zeros(self.nparams)
-            if tuple(a_inds + c_inds) not in self.exop_combinations:
+            key = tuple(a_inds + c_inds)
+            if key not in self.exop_combinations:
                 self.generate_possible_exops(a_inds, c_inds)
+            indices_multi = self.exop_combinations[key]
 
-            # FIXME: sometimes exop contains virtual orbitals in annihilators may need to explicitly
-            # excite
-            indices_multi = self.exop_combinations[tuple(a_inds + c_inds)]
-            # FIXME: filter out rows whose excitation operators do not have annihilator that is
-            # doubly occupied
+            # NOTE: the occupancy basis here is occ_indices(sd), the outer `sd`,
+            # i.e. sd1; not occ_indices(sd2) as in _olp. Carried over from the
+            # reference implementation, where which determinant is correct for
+            # occupancy filtering is flagged as needing further investigation.
+            if s_type != "free" and key not in self._filtered_sd1_basis:
+                _apply_seniority_filter(
+                    s_type,
+                    self.ind_exops,
+                    self.nspatial,
+                    indices_multi,
+                    set(slater.occ_indices(sd)),
+                )
+                self._filtered_sd1_basis.add(key)
 
-            # NOTE:
-            # Retaining the original pccd_ap1rog_NEW implementation using
-            # `occ_indices(sd)` here (rather than `sd2`).
-            # The correct determinant to use for occupancy filtering during
-            # excitation validation requires further investigation
-            occ_indices = set(slater.occ_indices(sd))
-
-            for exc_order in indices_multi:
-                indices_sign = indices_multi[exc_order]
-                selected_rows = []
-                for row_ind, row in enumerate(indices_sign):
-                    # occupied orbitals but have its spin composite also occupied
-                    # AND its composite CANNOT participate in other excitation operators
-                    trash = set([])
-                    skip_row = False
-                    for exop in (self.ind_exops[i] for i in row[:-1]):
-                        if len(exop) == 2:
-                            # skip because annihilator was used in a single excitation as the
-                            # opposite spin
-                            if exop[0] in trash:
-                                # skip
-                                skip_row = True
-                                break
-                            if exop[0] < self.nspatial:
-                                # skip because corresponding beta orbital is not occupied
-                                if exop[0] + self.nspatial not in occ_indices:
-                                    # skip
-                                    skip_row = True
-                                    break
-                                # this annihilator and its beta component cannot be used again
-                                else:
-                                    # add to trash
-                                    trash.add(exop[0])
-                                    trash.add(exop[0] + self.nspatial)
-                            if exop[0] >= self.nspatial:
-                                # skip because corresponding alpha orbital is not occupied
-                                if exop[0] - self.nspatial not in occ_indices:
-                                    # skip
-                                    skip_row = True
-                                    break
-                                # this annihilator and its alpha component cannot be used again
-                                else:
-                                    # add to trash
-                                    trash.add(exop[0])
-                                    trash.add(exop[0] - self.nspatial)
-                        # FIXME: not sure
-                        else:
-                            for j in exop[: len(exop) // 2]:
-                                # skip because annihilator was used before as part of a single
-                                # excitation or its opposite spin component
-                                if j in trash:
-                                    # skip
-                                    skip_row = True
-                                    break
-                                # not necessary because same orbital is not annihilated multiple
-                                # times by construction
-                                else:
-                                    trash.add(j)
-                            if skip_row:
-                                break
-
-                    if not skip_row:
-                        selected_rows.append(row_ind)
-
-                indices_multi[exc_order] = indices_sign[selected_rows]
-                # FIXME:
-                # print(selected_rows)
-                # print(indices_multi[exc_order])
-
-            amplitudes = self.product_amplitudes_multi(indices_multi, deriv=True)
-            # print(amplitudes)
-            val = sign * amplitudes
-            return val
+            return sign * self.product_amplitudes_multi(indices_multi, deriv=True)
 
         if isinstance(self.refwfn, CIWavefunction):
             val = np.zeros(self.nparams)
             for refsd in self.refwfn.sd_vec:
                 val += temp_olp(sd, refsd) * self.refwfn.get_overlap(refsd)
-            return val
         else:
-            return temp_olp(sd, self.refwfn)
+            val = temp_olp(sd, self.refwfn)
 
+        self._olp_deriv_cache[sd] = val
+        return val.copy()
 
     def _olp_double_derivative(self, sd):
-        r"""Calculate the double derivative of the overlap with the Slater determinant.
+        r"""Second derivative of the overlap with `sd`.
 
         .. math::
 
-        H_{ab} = \frac{\partial^2}{\partial t_a \partial t_b}
-            \left[ \langle \mathrm{SD} \mid \Psi_{\mathrm{CC}} \rangle \right]
+            H_{ab} = \frac{\partial^2}{\partial t_a \partial t_b}
+                \left\langle \mathrm{SD} \mid \Psi_{\mathrm{CC}} \right\rangle
 
-        Parameters
-        ----------
-        sd : int
-            Occupation vector of the left Slater determinant given as a bitstring.
-        
-        Returns
-        -------
-        olp double derivative: 2D numpy array with Hessian elements :math:`H_{ab}`.
-
+        Not memoized: the Hessian is evaluated far less often than the value and
+        gradient, and caching one (nparams, nparams) array per determinant is
+        expensive. The filter cache is still used, keyed on the same sd1 basis as
+        `_olp_deriv`.
         """
+        s_type = "sen-o" if self.legacy_deriv_filter else self.s_type
 
         def temp_olp_double_deriv(sd1, sd2):
             if sd1 == sd2:
                 return np.zeros((self.nparams, self.nparams))
-            # FIXME: this should definitely be vectorized
             c_inds, a_inds = slater.diff_orbs(sd1, sd2)
             if isinstance(a_inds, np.ndarray):
                 a_inds = a_inds.tolist()
             if isinstance(c_inds, np.ndarray):
                 c_inds = c_inds.tolist()
-            # NOTE: Indices of the annihilation (a_inds) and creation (c_inds) operators
-            # that need to be applied to sd2 to turn it into sd1
 
-            # get sign
             sign = slater.sign_excite(sd2, a_inds, c_inds)
 
-            val = np.zeros((self.nparams, self.nparams))
-            if tuple(a_inds + c_inds) not in self.exop_combinations:
+            key = tuple(a_inds + c_inds)
+            if key not in self.exop_combinations:
                 self.generate_possible_exops(a_inds, c_inds)
+            indices_multi = self.exop_combinations[key]
 
-            # FIXME: sometimes exop contains virtual orbitals in annihilators may need to explicitly
-            # excite
-            indices_multi = self.exop_combinations[tuple(a_inds + c_inds)]
-            # FIXME: filter out rows whose excitation operators do not have annihilator that is
-            # doubly occupied
+            # same occupancy basis as _olp_deriv: occ_indices(sd)
+            if s_type != "free" and key not in self._filtered_sd1_basis:
+                _apply_seniority_filter(
+                    s_type,
+                    self.ind_exops,
+                    self.nspatial,
+                    indices_multi,
+                    set(slater.occ_indices(sd)),
+                )
+                self._filtered_sd1_basis.add(key)
 
-            # NOTE:
-            # Retaining the original pccd_ap1rog_NEW implementation 
-            # of the whole _olp_double_deriv function alogn with
-            # `occ_indices(sd)` line.
-            # The correct determinant to use (`sd` or `sd2`) for occupancy filtering during
-            # excitation validation requires further investigation
-            occ_indices = set(slater.occ_indices(sd))
-
-            for exc_order in indices_multi:
-                indices_sign = indices_multi[exc_order]
-                selected_rows = []
-                for row_ind, row in enumerate(indices_sign):
-                    # occupied orbitals but have its spin composite also occupied
-                    # AND its composite CANNOT participate in other excitation operators
-                    trash = set([])
-                    skip_row = False
-                    for exop in (self.ind_exops[i] for i in row[:-1]):
-                        if len(exop) == 2:
-                            # skip because annihilator was used in a single excitation as the
-                            # opposite spin
-                            if exop[0] in trash:
-                                # skip
-                                skip_row = True
-                                break
-                            if exop[0] < self.nspatial:
-                                # skip because corresponding beta orbital is not occupied
-                                if exop[0] + self.nspatial not in occ_indices:
-                                    # skip
-                                    skip_row = True
-                                    break
-                                # this annihilator and its beta component cannot be used again
-                                else:
-                                    # add to trash
-                                    trash.add(exop[0])
-                                    trash.add(exop[0] + self.nspatial)
-                            if exop[0] >= self.nspatial:
-                                # skip because corresponding alpha orbital is not occupied
-                                if exop[0] - self.nspatial not in occ_indices:
-                                    # skip
-                                    skip_row = True
-                                    break
-                                # this annihilator and its alpha component cannot be used again
-                                else:
-                                    # add to trash
-                                    trash.add(exop[0])
-                                    trash.add(exop[0] - self.nspatial)
-                        # FIXME: not sure
-                        else:
-                            for j in exop[: len(exop) // 2]:
-                                # skip because annihilator was used before as part of a single
-                                # excitation or its opposite spin component
-                                if j in trash:
-                                    # skip
-                                    skip_row = True
-                                    break
-                                # not necessary because same orbital is not annihilated multiple
-                                # times by construction
-                                else:
-                                    trash.add(j)
-                            if skip_row:
-                                break
-
-                    if not skip_row:
-                        selected_rows.append(row_ind)
-
-                indices_multi[exc_order] = indices_sign[selected_rows]
-
-            hessian = self.product_amplitudes_multi_double_derivative(indices_multi)
-            val = sign * hessian
-            return val
+            return sign * self.product_amplitudes_multi_double_derivative(indices_multi)
 
         if isinstance(self.refwfn, CIWavefunction):
-            val = np.zeros(self.nparams, self.nparams)
+            val = np.zeros((self.nparams, self.nparams))
             for refsd in self.refwfn.sd_vec:
                 val += temp_olp_double_deriv(sd, refsd) * self.refwfn.get_overlap(refsd)
             return val
-        else:
-            return temp_olp_double_deriv(sd, self.refwfn)
+        return temp_olp_double_deriv(sd, self.refwfn)
+
 
