@@ -1,6 +1,7 @@
 """Test fanpy.script.make_script."""
 import subprocess
 import pytest
+import os
 
 from fanpy.scripts.gaussian.make_script import make_script
 
@@ -113,6 +114,8 @@ def test_make_script_variational_solvers(tmp_path):
     script_path = str(tmp_path / "script.py")
 
     # CMA default solver kwargs
+    # change directories to tmp_path so that no log files from cma are saved in test folder
+    os.chdir(tmp_path)
     make_script(
         2, oneint, twoint, "apig", objective="variational", solver="cma", filename=script_path
     )
