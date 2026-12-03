@@ -1,5 +1,6 @@
 from fanpy.scripts.gaussian.make_localize_hf import make_script
 import subprocess
+import os
 
 def test_make_script(tmp_path):
     geom = """
@@ -16,5 +17,7 @@ def test_make_script(tmp_path):
     system_inds = [1, 1, 2]
     calculate_filename = tmp_path/"calculate.py"
     make_script(xyz_file, basis_file, method, system_inds, filename=calculate_filename)
+    # change to tmp path so that no files are created in the test folder. 
+    os.chdir(tmp_path)
     result = subprocess.run(["python", calculate_filename])
     assert result.returncode == 0

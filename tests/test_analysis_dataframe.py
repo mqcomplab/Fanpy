@@ -379,7 +379,7 @@ def test_geminal_ref_sd_dataframe_formats():
     assert df.index.tolist() == ind_orbpairs
 
 
-def test_dataframe_io():
+def test_dataframe_io(tmp_path):
     """Test analysis.dataframe.base.DataFrameFanpy I/O methods."""
 
     nelec = 4
@@ -396,11 +396,12 @@ def test_dataframe_io():
     df = DataFrameCI(wfn, wfn_label="CIWavefunction")
 
     # Save the DataFrame to a CSV file
-    df.to_csv("test.csv")
+    filename = str(tmp_path / "test.csv")
+    df.to_csv(filename)
 
     # Load the DataFrame from the CSV file
     df_loaded = DataFrameCI()
-    df_loaded.read_csv("test.csv")
+    df_loaded.read_csv(filename)
 
     assert df_loaded.shape == df.shape
     assert df_loaded.index.tolist() == df.index.tolist()
