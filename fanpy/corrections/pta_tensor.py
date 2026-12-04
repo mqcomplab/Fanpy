@@ -1,6 +1,40 @@
 """AP1roG-PTa: perturbative correction for AP1roG (Limacher et al., PCCP 16, 5061 (2014)).
 
 Tensor (spatial-orbital) formulation for restricted, real orbitals.
+
+
+Public objects
+--------------
+PTa
+    Class that computes the AP1roG-PTa second-order energy correction.
+build_fock
+    Build the Fock matrix of the closed-shell reference determinant.
+geminal_energy
+    Return the projected AP1roG energy <0|H|psi>.
+source_terms
+    Compute the alpha-beta and same-spin source vectors b_L.
+apply_a_ab
+    Apply the Fock operator (F - E_0) to alpha-beta doubles amplitudes.
+apply_a_aa
+    Apply the Fock operator (F - E_0) to antisymmetric same-spin amplitudes.
+pta_energy
+    Compute the PTa second-order energy from the doubles amplitudes.
+solve_pta
+    Solve the PTa linear equations for the doubles amplitudes.
+
+Conventions used throughout this module
+---------------------------------------
+- ``nocc``  : number of doubly occupied spatial orbitals in the reference (``nelec // 2``).
+- ``nvir``  : number of virtual spatial orbitals (``nspatial - nocc``).
+- ``nspatial`` : total number of spatial orbitals.
+- Indices ``i, j, k, m`` run over occupied orbitals, ``a, b, d, e`` over virtual orbitals,
+  and ``p, q`` over all orbitals.
+- ``two_int`` is in physicist notation, ``two_int[p, q, r, s] = <pq|rs>``, in the spatial-orbital
+  basis, shape ``(nspatial, nspatial, nspatial, nspatial)``.
+- ``c`` (the geminal coefficients) is the AP1roG pair-excitation amplitude matrix,
+  ``c[i, a] = c_i^a``: the amplitude of promoting the electron pair in occupied orbital ``i``
+  to virtual orbital ``a`` (``psi = exp(sum_ia c_ia P_a^+ P_i)|0>`` with intermediate
+  normalization ``<0|psi> = 1``). Shape ``(nocc, nvir)``.
 """
 
 import inspect
@@ -25,9 +59,26 @@ __all__ = [
 
 
 def build_fock(one_int, two_int, nocc):
-    r"""Fock matrix of the closed-shell reference determinant (spatial orbitals).
+    r"""Build the Fock matrix of the closed-shell reference determinant (spatial orbitals).
 
     .. math:: f_{pq} = h_{pq} + \sum_k^{occ} (2 \langle pk|qk \rangle - \langle pk|kq \rangle)
+
+
+    Parameters
+    ----------
+    one_int : np.ndarray(nspatial, nspatial)
+        One-electron integrals :math:`h_{pq}` (kinetic energy + nuclear attraction) in the
+        spatial-orbital basis.
+    two_int : np.ndarray(nspatial, nspatial, nspatial, nspatial)
+        Two-electron integrals in physicist notation, ``two_int[p, q, r, s] = <pq|rs>``.
+    nocc : int
+        Number of doubly occupied spatial orbitals in the reference determinant.
+
+    Returns
+    -------
+    fock : np.ndarray(nspatial, nspatial)
+        Fock matrix over all spatial orbitals (occupied block ``fock[:nocc, :nocc]``,
+        virtual block ``fock[nocc:, nocc:]``).
     """
     coulomb = np.einsum("pkqk->pq", two_int[:, :nocc, :, :nocc])
     exchange = np.einsum("pkkq->pq", two_int[:, :nocc, :nocc, :])
@@ -35,14 +86,34 @@ def build_fock(one_int, two_int, nocc):
 
 
 def geminal_energy(one_int, fock, two_int, c, nocc):
-    r"""Projected AP1roG energy :math:`\langle 0|H|\psi\rangle` (no nuclear repulsion)."""
+    r"""Return the projected AP1roG energy :math:`\langle 0|H|\psi\rangle` (no nuclear repulsion).
+
+        Parameters
+    ----------
+    one_int : np.ndarray(nspatial, nspatial)
+        One-electron integrals :math:`h_{pq}`.
+    fock : np.ndarray(nspatial, nspatial)
+        Fock matrix of the reference determinant (see :func:`build_fock`).
+    two_int : np.ndarray(nspatial, nspatial, nspatial, nspatial)
+        Two-electron integrals in physicist notation, ``<pq|rs>``.
+    c : np.ndarray(nocc, nvir)
+        AP1roG geminal coefficients; ``c[i, a]`` is the amplitude of the pair excitation
+        ``i -> a`` (intermediate normalization, ``<0|psi> = 1``).
+    nocc : int
+        Number of doubly occupied spatial orbitals in the reference determinant.
+
+    Returns
+    -------
+    energy : float
+        :math:`\langle 0|H|\psi\rangle` without the nuclear repulsion energy.
+    """
     occ, vir = slice(0, nocc), slice(nocc, nocc + c.shape[1])
     ref = np.trace(one_int[occ, occ]) + np.trace(fock[occ, occ])
     return ref + np.sum(np.einsum("iiaa->ia", two_int[occ, occ, vir, vir]) * c)
 
 
 def source_terms(fock, two_int, c, nocc):
-    r"""Source vectors :math:`b_L = \langle L|H|\psi\rangle - \langle L|\psi\rangle E_{gem}`.
+    r"""Compute the source vectors :math:`b_L = \langle L|H|\psi\rangle - \langle L|\psi\rangle E_{gem}`.
 
     For AP1roG, :math:`\psi = e^{T_p}|0\rangle`, so :math:`b_L` is the connected doubles residual
     of pair CCD evaluated at the geminal amplitudes. Returns ``(b_ab, b_aa)``: the
@@ -51,6 +122,29 @@ def source_terms(fock, two_int, c, nocc):
     and the (antisymmetric) same-spin block ``b_aa[i, j, a, b]`` for
     :math:`a^\dagger_{a\alpha} a^\dagger_{b\alpha} a_{j\alpha} a_{i\alpha}|0\rangle` (i<j, a<b).
     The beta-beta block equals the alpha-alpha one.
+    
+
+    Parameters
+    ----------
+    fock : np.ndarray(nspatial, nspatial)
+        Fock matrix of the reference determinant (see :func:`build_fock`).
+    two_int : np.ndarray(nspatial, nspatial, nspatial, nspatial)
+        Two-electron integrals in physicist notation, ``<pq|rs>``.
+    c : np.ndarray(nocc, nvir)
+        AP1roG geminal coefficients; ``c[i, a]`` is the amplitude of the pair excitation
+        ``i -> a``.
+    nocc : int
+        Number of doubly occupied spatial orbitals in the reference determinant.
+
+    Returns
+    -------
+    b_ab : np.ndarray(nocc, nocc, nvir, nvir)
+        Alpha-beta source vector. The pair-excitation elements ``b_ab[i, i, a, a]`` are the
+        AP1roG residual and vanish for a converged wavefunction.
+    b_aa : np.ndarray(nocc, nocc, nvir, nvir)
+        Antisymmetric same-spin source vector (only ``i < j``, ``a < b`` elements are
+        independent; the rest follow from antisymmetry). Identical for alpha-alpha and
+        beta-beta.
     """
     nvir = c.shape[1]
     occ, vir = slice(0, nocc), slice(nocc, nocc + nvir)
@@ -91,7 +185,23 @@ def source_terms(fock, two_int, c, nocc):
 
 
 def apply_a_ab(t, fock, nocc):
-    r"""Apply :math:`\langle L|F - E_0|K\rangle` to alpha-beta amplitudes ``t[i, j, a, b]``."""
+    r"""Apply :math:`\langle L|F - E_0|K\rangle` to alpha-beta amplitudes ``t[i, j, a, b]``.
+
+        Parameters
+    ----------
+    t : np.ndarray(nocc, nocc, nvir, nvir)
+        Alpha-beta doubles amplitudes; ``t[i, j, a, b]`` belongs to the determinant with
+        ``i -> a`` (alpha) and ``j -> b`` (beta).
+    fock : np.ndarray(nspatial, nspatial)
+        Fock matrix of the reference determinant (see :func:`build_fock`).
+    nocc : int
+        Number of doubly occupied spatial orbitals in the reference determinant.
+
+    Returns
+    -------
+    out : np.ndarray(nocc, nocc, nvir, nvir)
+        The Fock operator (minus the reference energy) acting on ``t``; same layout as ``t``.
+    """
     f_oo, f_vv = fock[:nocc, :nocc], fock[nocc:, nocc:]
     out = np.tensordot(t, f_vv, axes=([3], [1]))                           # f_be t_ij^ae
     out += np.tensordot(f_vv, t, axes=([1], [2])).transpose(1, 2, 0, 3)    # f_ae t_ij^eb
@@ -101,7 +211,24 @@ def apply_a_ab(t, fock, nocc):
 
 
 def apply_a_aa(u, fock, nocc):
-    """Apply the same operator to antisymmetric same-spin amplitudes ``u[i, j, a, b]``."""
+    r"""Apply the same operator to antisymmetric same-spin amplitudes ``u[i, j, a, b]``.
+
+        Parameters
+    ----------
+    u : np.ndarray(nocc, nocc, nvir, nvir)
+        Same-spin (alpha-alpha or beta-beta) doubles amplitudes, antisymmetric under
+        ``i <-> j`` and under ``a <-> b``.
+    fock : np.ndarray(nspatial, nspatial)
+        Fock matrix of the reference determinant (see :func:`build_fock`).
+    nocc : int
+        Number of doubly occupied spatial orbitals in the reference determinant.
+
+    Returns
+    -------
+    out : np.ndarray(nocc, nocc, nvir, nvir)
+        The Fock operator (minus the reference energy) acting on ``u``; antisymmetric, same
+        layout as ``u``.
+    """
     f_oo, f_vv = fock[:nocc, :nocc], fock[nocc:, nocc:]
     x = np.tensordot(u, f_vv, axes=([3], [1]))                              # f_be u_ij^ae
     y = np.tensordot(u, f_oo, axes=([1], [0])).transpose(0, 3, 1, 2)        # f_mj u_im^ab
@@ -109,7 +236,24 @@ def apply_a_aa(u, fock, nocc):
 
 
 def pta_energy(t_ab, u_aa, two_int, nocc):
-    r"""Second-order energy :math:`\sum_K t_K \langle 0|H|K\rangle` (:math:`c_0 = 1`)."""
+    r"""Compute the second-order energy :math:`\sum_K t_K \langle 0|H|K\rangle` (:math:`c_0 = 1`).
+
+        Parameters
+    ----------
+    t_ab : np.ndarray(nocc, nocc, nvir, nvir)
+        Alpha-beta doubles amplitudes (pair and broken-pair).
+    u_aa : np.ndarray(nocc, nocc, nvir, nvir)
+        Antisymmetric same-spin doubles amplitudes (alpha-alpha; beta-beta is identical).
+    two_int : np.ndarray(nspatial, nspatial, nspatial, nspatial)
+        Two-electron integrals in physicist notation, ``<pq|rs>``.
+    nocc : int
+        Number of doubly occupied spatial orbitals in the reference determinant.
+
+    Returns
+    -------
+    energy : float
+        PTa second-order energy correction.
+    """
     nvir = t_ab.shape[2]
     g_oovv = two_int[:nocc, :nocc, nocc:nocc + nvir, nocc:nocc + nvir]
     e_ab = np.sum(t_ab * g_oovv)
@@ -118,10 +262,39 @@ def pta_energy(t_ab, u_aa, two_int, nocc):
 
 
 def _pair_indices(n):
+    r"""Return the strictly upper-triangular index pairs ``(p, q)`` with ``p < q``.
+
+    Parameters
+    ----------
+    n : int
+        Number of orbitals (occupied or virtual).
+
+    Returns
+    -------
+    rows, cols : np.ndarray
+        Index arrays of the ``n * (n - 1) / 2`` pairs, as from ``np.triu_indices(n, k=1)``.
+    """
     return np.triu_indices(n, k=1)
 
 
 def _unpack_aa(vec, nocc, nvir):
+    r"""Expand a vector of independent same-spin amplitudes into a full antisymmetric tensor.
+
+    Parameters
+    ----------
+    vec : np.ndarray(n_occ_pairs * n_vir_pairs)
+        Amplitudes for ``i < j`` and ``a < b``, with the occupied pair as the slow index.
+    nocc : int
+        Number of occupied spatial orbitals.
+    nvir : int
+        Number of virtual spatial orbitals.
+
+    Returns
+    -------
+    u : np.ndarray(nocc, nocc, nvir, nvir)
+        Tensor antisymmetric under ``i <-> j`` and ``a <-> b``.
+    """
+
     io, jo = _pair_indices(nocc)
     ia, ib = _pair_indices(nvir)
     u = np.zeros((nocc, nocc, nvir, nvir))
@@ -135,13 +308,64 @@ def _unpack_aa(vec, nocc, nvir):
 
 
 def _pack_aa(u, nocc, nvir):
+    r"""Extract the independent (``i < j``, ``a < b``) elements of an antisymmetric tensor.
+
+    Inverse of :func:`_unpack_aa`.
+
+    Parameters
+    ----------
+    u : np.ndarray(nocc, nocc, nvir, nvir)
+        Tensor antisymmetric under ``i <-> j`` and ``a <-> b``.
+    nocc : int
+        Number of occupied spatial orbitals.
+    nvir : int
+        Number of virtual spatial orbitals.
+
+    Returns
+    -------
+    vec : np.ndarray(n_occ_pairs * n_vir_pairs)
+        Flattened independent elements.
+    """
     io, jo = _pair_indices(nocc)
     ia, ib = _pair_indices(nvir)
     return u[io[:, None], jo[:, None], ia[None, :], ib[None, :]].ravel()
 
 
 def _solve_linear(matvec, rhs, diag, solver, tol, maxiter, restart):
-    """Solve ``A x = rhs`` with GMRES (Jacobi preconditioned) or a dense direct solve."""
+    r"""Solve ``A x = rhs`` with GMRES (Jacobi preconditioned) or a dense direct solve.
+
+    Parameters
+    ----------
+    matvec : callable
+        Function ``x -> A @ x`` acting on flat vectors of length ``rhs.size``.
+    rhs : np.ndarray(size)
+        Right-hand side vector.
+    diag : np.ndarray(size)
+        Approximate diagonal of ``A`` (orbital-energy denominators), used as the Jacobi
+        preconditioner. Entries with magnitude below ``1e-8`` are replaced by 1.
+    solver : {"gmres", "direct"}
+        ``"direct"`` builds the dense matrix column by column and solves it; anything else
+        uses GMRES.
+    tol : float
+        Relative residual tolerance for GMRES.
+    maxiter : int
+        Maximum number of GMRES outer iterations.
+    restart : int
+        GMRES restart length.
+
+    Returns
+    -------
+    sol : np.ndarray(size)
+        Solution vector.
+    residual : float
+        Relative residual ``||A sol - rhs|| / ||rhs||`` (0.0 if ``rhs`` is empty or zero).
+
+    Raises
+    ------
+    RuntimeError
+        If GMRES does not converge.
+    """
+
     size = rhs.size
     rhs_norm = np.linalg.norm(rhs)
     if size == 0 or rhs_norm == 0.0:
@@ -166,7 +390,42 @@ def _solve_linear(matvec, rhs, diag, solver, tol, maxiter, restart):
 
 
 def solve_pta(fock, two_int, c, nocc, solver="gmres", tol=1e-10, maxiter=500, restart=50):
-    """Solve the PTa equations; return ``(t_ab, u_aa, residual_norm, b_ab, b_aa)``."""
+    r"""Solve the PTa equations; return ``(t_ab, u_aa, residual_norm, b_ab, b_aa)``.
+
+    Parameters
+    ----------
+    fock : np.ndarray(nspatial, nspatial)
+        Fock matrix of the reference determinant (see :func:`build_fock`).
+    two_int : np.ndarray(nspatial, nspatial, nspatial, nspatial)
+        Two-electron integrals in physicist notation, ``<pq|rs>``.
+    c : np.ndarray(nocc, nvir)
+        AP1roG geminal coefficients; ``c[i, a]`` is the amplitude of the pair excitation
+        ``i -> a``.
+    nocc : int
+        Number of doubly occupied spatial orbitals in the reference determinant.
+    solver : {"gmres", "direct"}, optional, default: "gmres"
+        Linear solver: Jacobi-preconditioned GMRES or a dense direct solve.
+    tol : float, optional, default: 1e-10
+        Relative residual tolerance for GMRES.
+    maxiter : int, optional, default: 500
+        Maximum number of GMRES outer iterations.
+    restart : int, optional, default: 50
+        GMRES restart length.
+
+    Returns
+    -------
+    t_ab : np.ndarray(nocc, nocc, nvir, nvir)
+        Alpha-beta doubles amplitudes.
+    u_aa : np.ndarray(nocc, nocc, nvir, nvir)
+        Antisymmetric same-spin doubles amplitudes (same for alpha-alpha and beta-beta).
+    residual_norm : float
+        Larger of the relative residuals of the alpha-beta and same-spin linear solves.
+    b_ab : np.ndarray(nocc, nocc, nvir, nvir)
+        Alpha-beta source vector (see :func:`source_terms`).
+    b_aa : np.ndarray(nocc, nocc, nvir, nvir)
+        Same-spin source vector (see :func:`source_terms`).
+    """
+
     nvir = c.shape[1]
     b_ab, b_aa = source_terms(fock, two_int, c, nocc)
     eps_o, eps_v = np.diag(fock)[:nocc], np.diag(fock)[nocc:]
@@ -197,31 +456,81 @@ class PTa:
     application, :math:`O(o v^3)` memory beyond the amplitudes) so no determinant loops and no
     auxiliary Hamiltonian are needed.
 
-    Parameters
-    ----------
-    wfn : AP1roG
-        Converged AP1roG wavefunction (reference = lowest ``nelec // 2`` spatial orbitals).
-    ham : RestrictedMolecularHamiltonian
-        Hamiltonian in the orbital basis of ``wfn`` (real, restricted orbitals).
-    solver : {"gmres", "direct"}
-        Jacobi-preconditioned GMRES (default) or a dense solve for small systems / checks.
-    tol, maxiter, restart
-        GMRES controls (relative residual tolerance, outer iterations, restart length).
-    verify_params : bool
-        Cross-check a few geminal coefficients against ``wfn.get_overlap``.
+    The constructor arguments are documented in ``__init__``.
+
+    Public methods
+    --------------
+    refresh()
+        Re-read the geminal and Hamiltonian; recompute the energy and source vectors.
+    compute_correction()
+        Solve the PTa equations and return the second-order energy correction.
+    get_diagnostics()
+        Return sanity numbers about the solution.
 
     Attributes
+
     ----------
+    wfn : AP1roG
+        The AP1roG wavefunction.
+    ham : RestrictedMolecularHamiltonian
+        The Hamiltonian.
+    nocc : int
+        Number of doubly occupied spatial orbitals (``nelec // 2``).
+    nvir : int
+        Number of virtual spatial orbitals.
+    nspatial : int
+        Total number of spatial orbitals.
+    c : np.ndarray(nocc, nvir)
+        Geminal coefficients; ``c[i, a]`` is the amplitude of the pair excitation ``i -> a``.
+    one_int : np.ndarray(nspatial, nspatial)
+        One-electron integrals.
+    two_int : np.ndarray(nspatial, nspatial, nspatial, nspatial)
+        Two-electron integrals in physicist notation.
+    fock : np.ndarray(nspatial, nspatial)
+        Fock matrix of the reference determinant.
     h0c : float
         Projected AP1roG energy (without nuclear repulsion).
     correction : float
         PTa second-order energy (after ``compute_correction``).
     residual_norm : float
         Relative residual of the linear equations (after ``compute_correction``).
+    amplitudes_ab : np.ndarray(nocc, nocc, nvir, nvir)
+        Alpha-beta doubles amplitudes (after ``compute_correction``).
+    amplitudes_aa : np.ndarray(nocc, nocc, nvir, nvir)
+        Antisymmetric same-spin doubles amplitudes (after ``compute_correction``).
+    b_ab, b_aa : np.ndarray(nocc, nocc, nvir, nvir)
+        Source vectors (after ``compute_correction``).
     """
 
     def __init__(self, wfn, ham, solver="gmres", tol=1e-10, maxiter=500, restart=50,
                  verify_params=True):
+        r"""Initialize the PTa correction and read the geminal and integrals.
+
+        Parameters
+        ----------
+        wfn : AP1roG
+            Converged AP1roG wavefunction (reference = lowest ``nelec // 2`` spatial orbitals).
+        ham : RestrictedMolecularHamiltonian
+            Hamiltonian in the orbital basis of ``wfn`` (real, restricted orbitals).
+        solver : {"gmres", "direct"}, optional, default: "gmres"
+            Jacobi-preconditioned GMRES, or a dense solve for small systems / checks.
+        tol : float, optional, default: 1e-10
+            GMRES relative residual tolerance.
+        maxiter : int, optional, default: 500
+            GMRES maximum number of outer iterations.
+        restart : int, optional, default: 50
+            GMRES restart length.
+        verify_params : bool, optional, default: True
+            Cross-check a few geminal coefficients against ``wfn.get_overlap``.
+
+        Raises
+        ------
+        TypeError
+            If ``wfn`` is not an ``AP1roG`` or ``ham`` is not a ``RestrictedMolecularHamiltonian``.
+        ValueError
+            If ``solver`` is invalid or the number of electrons is odd.
+        """
+
         if not isinstance(wfn, AP1roG):
             raise TypeError("PTa currently supports AP1roG only.")
         if not isinstance(ham, RestrictedMolecularHamiltonian):
@@ -242,6 +551,24 @@ class PTa:
         self.refresh()
 
     def _geminal_coefficients(self):
+        r"""Extract the geminal coefficient matrix ``c`` from the wavefunction parameters.
+
+        Accepts either the ``(nocc, nvir)`` layout or the full ``(nocc, nspatial)`` layout
+        whose first ``nocc`` columns are the identity. If ``verify_params`` is set, a few
+        coefficients are checked against ``wfn.get_overlap`` (ratio to the reference overlap).
+
+        Returns
+        -------
+        coeffs : np.ndarray(nocc, nvir)
+            Geminal coefficients; ``coeffs[i, a]`` is the pair excitation ``i -> a``.
+
+        Raises
+        ------
+        ValueError
+            If the parameter shape is unexpected, the reference determinant does not occupy
+            the lowest spatial orbitals, or a coefficient does not match ``wfn.get_overlap``.
+        """
+
         params = np.asarray(self.wfn.params, dtype=float)
         nocc, nvir = self.nocc, self.nvir
         if params.shape == (nocc, self.nspatial) and np.allclose(params[:, :nocc], np.eye(nocc)):
@@ -263,7 +590,12 @@ class PTa:
         return coeffs
 
     def refresh(self):
-        """Re-read the geminal and Hamiltonian; recompute the energy and source vectors."""
+        r"""Re-read the geminal and Hamiltonian; recompute the energy and source vectors.
+
+        Call this after changing ``wfn.params`` or the integrals in ``ham``. Resets
+        ``correction`` to ``None``; updates ``c``, ``one_int``, ``two_int``, ``fock`` and
+        ``h0c``.
+        """
         self.c = self._geminal_coefficients()
         self.one_int = np.asarray(self.ham.one_int, dtype=float)
         self.two_int = np.asarray(self.ham.two_int, dtype=float)
@@ -272,7 +604,16 @@ class PTa:
         self.correction = None
 
     def compute_correction(self):
-        """Solve the PTa equations and return the second-order energy correction."""
+        r"""Solve the PTa equations and return the second-order energy correction.
+
+        Also stores ``amplitudes_ab``, ``amplitudes_aa``, ``b_ab``, ``b_aa``,
+        ``residual_norm`` and ``correction`` on the instance.
+
+        Returns
+        -------
+        correction : float
+            PTa second-order energy correction (to be added to ``h0c``).
+        """
         t_ab, u_aa, residual, b_ab, b_aa = solve_pta(
             self.fock, self.two_int, self.c, self.nocc, self.solver, self.tol, self.maxiter, self.restart
         )
@@ -282,7 +623,21 @@ class PTa:
         return self.correction
 
     def get_diagnostics(self):
-        """Return sanity numbers; ``pair_source_norm`` is the AP1roG residual (should be ~0)."""
+        r"""Return sanity numbers; ``pair_source_norm`` is the AP1roG residual (should be ~0).
+
+        Runs ``compute_correction`` first if it has not been run yet.
+
+        Returns
+        -------
+        diagnostics : dict
+            - ``geminal_energy`` (float): projected AP1roG energy ``h0c``.
+            - ``correction`` (float): PTa second-order energy.
+            - ``residual_norm`` (float): relative residual of the linear solve.
+            - ``pair_source_norm`` (float): max absolute pair-excitation source element
+              (the AP1roG residual).
+            - ``n_alpha_beta`` (int): number of alpha-beta amplitudes.
+            - ``n_same_spin`` (int): number of independent same-spin amplitudes.
+        """
         if self.correction is None:
             self.compute_correction()
         io, iv = np.arange(self.nocc), np.arange(self.nvir)
