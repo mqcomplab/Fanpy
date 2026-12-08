@@ -215,11 +215,6 @@ class fastPCCD(BaseCC):
            https://doi.org/10.1063/5.0202035
     """
 
-    #: Reproduce the reference implementation's derivative filtering, which ignores
-    #: `s_type` and always applies the "sen-o" rule. Set to False to make the
-    #: derivative honour `s_type`. Only matters when s_type != "sen-o".
-    legacy_deriv_filter = True
-
     def __init__(
         self,
         nelec,
@@ -256,20 +251,18 @@ class fastPCCD(BaseCC):
     # cache management
     # ------------------------------------------------------------------
     def _init_caches(self):
-        self._filtered_ref_basis = set()   # keys filtered under occ_indices(sd2)
-        self._filtered_sd1_basis = set()   # keys filtered under occ_indices(sd1)
+        # (sd2, key) -> seniority-filtered copy of exop_combinations[key]
+        self._filtered_cache = {}
         self._olp_cache = {}
         self._olp_deriv_cache = {}
 
     def clear_filter_cache(self):
-        """Forget which excitation have already been seniority-filtered.
+        """Forget the seniority-filtered excitation products.
 
-        Called automatically when the reference changes or when `exop_combinations`
-        is discarded. Call manually only if you mutate wavefunction state through a
-        path this class doesn't intercept.
+        Called automatically when the reference, the excitation operators or `s_type`
+        change. `exop_combinations` itself is never modified by the filter.
         """
-        self._filtered_ref_basis.clear()
-        self._filtered_sd1_basis.clear()
+        self._filtered_cache.clear()
 
     def clear_overlap_cache(self):
         """Invalidate memoized overlaps. Called automatically whenever the
@@ -286,16 +279,6 @@ class fastPCCD(BaseCC):
         # assign_params.
         super().clear_cache(*args, **kwargs)
         self.clear_overlap_cache()
-
-    def generate_possible_exops(self, a_inds, c_inds):
-        # BaseCC may discard exop_combinations wholesale (refresh_exops). If it
-        # does, previously filtered keys come back unfiltered, so the filter cache
-        # must be dropped at the same moment.
-        n_before = len(self.exop_combinations)
-        result = super().generate_possible_exops(a_inds, c_inds)
-        if len(self.exop_combinations) < n_before:
-            self.clear_filter_cache()
-        return result
 
     # ------------------------------------------------------------------
     # assignment methods (carried over from the reference implementation)
@@ -388,6 +371,51 @@ class fastPCCD(BaseCC):
     # ------------------------------------------------------------------
     # overlaps
     # ------------------------------------------------------------------
+    def _get_indices_multi(self, a_inds, c_inds, sd2):
+        """Excitation products that take `sd2` to the determinant given by (a_inds, c_inds).
+
+        This is the single place where `s_type` filtering happens, and it is shared by
+        `_olp`, `_olp_deriv` and `_olp_double_derivative`, so the value, gradient and
+        Hessian always sum over the same products (the derivatives are exact derivatives
+        of `_olp`). The occupancy used by the filter is always that of `sd2`, the
+        determinant the excitations act on.
+
+        The filter never edits `exop_combinations`: it works on a shallow copy of the entry
+        (the filter rebinds whole arrays and never modifies one in place), so the result cannot
+        depend on which method was called first. Orders from which nothing was removed share
+        the original array, so for the pCCD pool (where the filter removes nothing) the extra
+        memory is negligible.
+
+        BaseCC evicts old entries of `exop_combinations` to respect `memory` and
+        `refresh_exops`. Whenever a miss may have triggered an eviction, the filtered views of
+        evicted keys are dropped too, so this cache cannot outlive that budget.
+        """
+        key = tuple(a_inds + c_inds)
+        if key not in self.exop_combinations:
+            self.generate_possible_exops(a_inds, c_inds)
+            stale = [fk for fk in self._filtered_cache if fk[1] not in self.exop_combinations]
+            for fk in stale:
+                del self._filtered_cache[fk]
+        base = self.exop_combinations[key]
+        if self.s_type == "free":
+            return base
+        fkey = (sd2, key)
+        filtered = self._filtered_cache.get(fkey)
+        if filtered is None:
+            filtered = dict(base)
+            _apply_seniority_filter(
+                self.s_type,
+                self.ind_exops,
+                self.nspatial,
+                filtered,
+                set(slater.occ_indices(sd2)),
+            )
+            for order, rows in filtered.items():
+                if len(rows) == len(base[order]):
+                    filtered[order] = base[order]  # nothing removed: share, don't duplicate
+            self._filtered_cache[fkey] = filtered
+        return filtered
+
     def _olp(self, sd):
         r"""Matrix element of the CC operator between `sd` and the reference.
 
@@ -412,20 +440,7 @@ class fastPCCD(BaseCC):
 
             sign = slater.sign_excite(sd2, a_inds, c_inds)
 
-            key = tuple(a_inds + c_inds)
-            if key not in self.exop_combinations:
-                self.generate_possible_exops(a_inds, c_inds)
-            indices_multi = self.exop_combinations[key]
-
-            if self.s_type != "free" and key not in self._filtered_ref_basis:
-                _apply_seniority_filter(
-                    self.s_type,
-                    self.ind_exops,
-                    self.nspatial,
-                    indices_multi,
-                    set(slater.occ_indices(sd2)),
-                )
-                self._filtered_ref_basis.add(key)
+            indices_multi = self._get_indices_multi(a_inds, c_inds, sd2)
 
             return sign * self.product_amplitudes_multi(indices_multi)
 
@@ -445,8 +460,6 @@ class fastPCCD(BaseCC):
             # hand out a copy: the caller must never be able to corrupt the cache
             return self._olp_deriv_cache[sd].copy()
 
-        s_type = "sen-o" if self.legacy_deriv_filter else self.s_type
-
         def temp_olp(sd1, sd2):
             if sd1 == sd2:
                 return np.zeros(self.nparams)
@@ -458,24 +471,7 @@ class fastPCCD(BaseCC):
 
             sign = slater.sign_excite(sd2, a_inds, c_inds)
 
-            key = tuple(a_inds + c_inds)
-            if key not in self.exop_combinations:
-                self.generate_possible_exops(a_inds, c_inds)
-            indices_multi = self.exop_combinations[key]
-
-            # NOTE: the occupancy basis here is occ_indices(sd), the outer `sd`,
-            # i.e. sd1; not occ_indices(sd2) as in _olp. Carried over from the
-            # reference implementation, where which determinant is correct for
-            # occupancy filtering is flagged as needing further investigation.
-            if s_type != "free" and key not in self._filtered_sd1_basis:
-                _apply_seniority_filter(
-                    s_type,
-                    self.ind_exops,
-                    self.nspatial,
-                    indices_multi,
-                    set(slater.occ_indices(sd)),
-                )
-                self._filtered_sd1_basis.add(key)
+            indices_multi = self._get_indices_multi(a_inds, c_inds, sd2)
 
             return sign * self.product_amplitudes_multi(indices_multi, deriv=True)
 
@@ -499,11 +495,8 @@ class fastPCCD(BaseCC):
 
         Not memoized: the Hessian is evaluated far less often than the value and
         gradient, and caching one (nparams, nparams) array per determinant is
-        expensive. The filter cache is still used, keyed on the same sd1 basis as
-        `_olp_deriv`.
+        expensive. The filtered products are shared with `_olp` and `_olp_deriv`.
         """
-        s_type = "sen-o" if self.legacy_deriv_filter else self.s_type
-
         def temp_olp_double_deriv(sd1, sd2):
             if sd1 == sd2:
                 return np.zeros((self.nparams, self.nparams))
@@ -515,21 +508,7 @@ class fastPCCD(BaseCC):
 
             sign = slater.sign_excite(sd2, a_inds, c_inds)
 
-            key = tuple(a_inds + c_inds)
-            if key not in self.exop_combinations:
-                self.generate_possible_exops(a_inds, c_inds)
-            indices_multi = self.exop_combinations[key]
-
-            # same occupancy basis as _olp_deriv: occ_indices(sd)
-            if s_type != "free" and key not in self._filtered_sd1_basis:
-                _apply_seniority_filter(
-                    s_type,
-                    self.ind_exops,
-                    self.nspatial,
-                    indices_multi,
-                    set(slater.occ_indices(sd)),
-                )
-                self._filtered_sd1_basis.add(key)
+            indices_multi = self._get_indices_multi(a_inds, c_inds, sd2)
 
             return sign * self.product_amplitudes_multi_double_derivative(indices_multi)
 
@@ -539,5 +518,4 @@ class fastPCCD(BaseCC):
                 val += temp_olp_double_deriv(sd, refsd) * self.refwfn.get_overlap(refsd)
             return val
         return temp_olp_double_deriv(sd, self.refwfn)
-
 
