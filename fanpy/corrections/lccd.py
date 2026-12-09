@@ -186,27 +186,26 @@ class LCCD:
     def _excite(sd, k, l, c, d):
         r"""Apply a_c^+ a_k a_d^+ a_l (rightmost operator first) to a Slater determinant.
 
+        The determinant is obtained from `slater.excite` and the phase from`slater.sign_excite` 
+        (annihilators applied in the order k, l; creators in the order d, c).
+
         Parameters
         ----------
         sd : int
-            Slater determinant (bit p set <=> spin orbital p occupied).
+            Slater determinant
         k, l, c, d : int
-            Spin-orbital indices (annihilate l, create d, annihilate k, create c).
+            Spin-orbital indices (k, l: occupied in the reference; c, d: virtual).
 
         Returns
         -------
         (phase, new_sd) : (int, int) or None
             Phase (+1/-1) and resulting determinant, or None if the excitation vanishes.
         """
-        phase = 1
-        for orb, annihilate in ((l, True), (d, False), (k, True), (c, False)):
-            occupied = (sd >> orb) & 1
-            if occupied != annihilate:
-                return None
-            if bin(sd & ((1 << orb) - 1)).count("1") % 2:
-                phase = -phase
-            sd ^= 1 << orb
-        return phase, sd
+        new_sd = slater.excite(sd, k, l, c, d)
+        if new_sd is None:
+            return None
+
+        return slater.sign_excite(sd, (k,l), (d, c)), new_sd
 
     def _bra_dets(self, mu):
         r"""Determinants (with phases and weights) of the biorthogonal bra
