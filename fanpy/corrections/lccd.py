@@ -1,24 +1,8 @@
-# Corrected LCCD implementation for AP1roG, based on Boguslawski & Ayers (2015): 10.1021/acs.jctc.5b00776.
-#
-# Fixes applied relative to the original "first implementation":
-#   (A) A_mu_nu accumulator was being reset inside the 'for m in pspace' loop,
-#       so only the last pspace determinant ever contributed. Fixed by
-#       accumulating over m before applying the diagonal correction.
-#   (B) Parameters were enumerated over ALL ordered (i,j,a,b), even though
-#       tau_(i,j,a,b) == tau_(j,i,b,a) (E_ai and E_bj commute). See the conditions
-#       set in the paper. This produced exact duplicate rows/columns in A -> singular 
-#       matrix -> needed lstsq.
-#       Fixed by enumerating only unique, unordered occ-virt pairs (P<Q).
-#   (C) The excluded pair-excitation case (i=j, a=b, t_ii^aa=0) was still
-#       being created as a parameter with an all-zero row/column (since
-#       _generate_sub_exops strips all its sub-excitations). This is now
-#       automatically excluded by the P<Q parameterization.
-#   (D) Solve with np.linalg.solve instead of scipy.linalg.lstsq now that A
-#       should be square and (generically) non-singular.
-#   Energy formula: corrected to properly sum both index orderings of each
-#   unique amplitude (see note in compute_correction).
+# LCCD implementation for AP1roG following Boguslawski & Ayers (2015): 10.1021/acs.jctc.5b00776.
 
+import inspect
 import numpy as np
+from scipy.sparse.linalg import LinearOperator, gmres
 
 from fanpy.wfn.geminal.ap1rog import AP1roG
 from fanpy.tools import slater
@@ -43,10 +27,18 @@ class LCCD:
         \hat{E}_{ai} = a_a^{\dagger}a_i + a_{\bar{a}}^{\dagger} a_{\bar{i}}
 
     Because :math:`\hat E_{ai}` and :math:`\hat E_{bj}` commute,
-    :math:`\hat\tau_{(i,j,a,b)} = \hat\tau_{(j,i,b,a)}`: this is the *same*
-    excitation operator, not two different ones. Parameters here are
-    therefore indexed by unordered pairs of (occupied, virtual) spatial
-    orbital indices, {(i,a), (j,b)} with (i,a) != (j,b), each stored once.
+    :math:`\hat\tau_{(i,j,a,b)} = \hat\tau_{(j,i,b,a)}`. Parameters are therefore
+    indexed by unordered pairs {(i,a),(j,b)} with (i,a) != (j,b), each stored once,
+    and :math:`\hat\tau_\nu = \hat E_{ai}\hat E_{bj}` enters :math:`\hat T_2` with weight 1.
+
+    Equations (paper eqs. 8, 11-14), with the biorthogonal bra
+    :math:`\langle\tilde\mu| = \frac13\langle ij^{ab}| + \frac16\langle ij^{ba}|`:
+
+    .. math::
+
+        B_\mu + \sum_\nu A_{\mu\nu} t_\nu = 0, \quad
+        B_\mu = \langle\tilde\mu|H|AP1roG\rangle, \quad
+        A_{\mu\nu} = \langle\tilde\mu|[H,\tau_\nu]|AP1roG\rangle
 
     Attributes
     ----------
@@ -55,7 +47,8 @@ class LCCD:
     ham : GeneralizedMolecularHamiltonian
         Hamiltonian used to compute the correction
     pspace : list of int
-        Projection space (list of Slater determinants)
+        Projection space (list of Slater determinants). Must contain every
+        determinant with nonzero overlap with the AP1roG wavefunction.
     ref_sd : int
         Reference Slater determinant of the wfn instance
     nspatial : int
@@ -66,27 +59,29 @@ class LCCD:
         Matrix A (nparams x nparams)
     b_vector : np.ndarray
         Vector B (nparams,)
+    overlap_matrix : np.ndarray
+        <~mu|tau_nu|Phi0> (should be the identity)
     amplitudes : np.ndarray
         Solved amplitudes t_nu
     dict_exops_ind : dictionary of 4-tuple of int to int
-        Unique excitation operators (i,j,a,b) (spatial-orbital indices,
-        i < j-equivalence enforced via pair ordering) mapped to parameter
-        index
+        Unique excitation operators (i,j,a,b) (spatial-orbital indices)
+        mapped to parameter index
     dict_ind_exops : dictionary of int to 4-tuple of int
         Inverse of dict_exops_ind
     nparams : int
-        Number of independent amplitudes        
+        Number of independent amplitudes
 
     Methods
     -------
     __init__(self, wfn, ham, pspace)
     generate_exops(self)
     _generate_sub_exops(self, mu)
+    _excite(self, sd, k, l, c, d)
+    _bra_dets(self, mu)
     calculate_b(self)
     calculate_a(self)
-    compute_correction(self)
+    compute_correction(self, tol=1e-10, maxiter=500, restart=50)
     test_biorthogonality(self, atol=1e-8)
-        Diagnostic: checks <mu|nu> == delta_mu_nu for the bra actually used.
     """
 
     def __init__(self, wfn, ham, pspace):
@@ -158,8 +153,8 @@ class LCCD:
               + a_{\bar a}^\dagger a_{\bar i}\, a_b^\dagger a_j
               + a_{\bar a}^\dagger a_{\bar i}\, a_{\bar b}^\dagger a_{\bar j}
 
-        Pair-excitation sub-terms (which vanish by orthogonality to
-        |AP1roG>) are stripped.
+        Each sub-excitation (k,l,c,d) stands for a_c^+ a_k a_d^+ a_l.
+        Pair-excitation sub-terms are stripped.
 
         Parameters
         ----------
@@ -187,18 +182,67 @@ class LCCD:
             sub_exops.append((k, l, c, d))
         return sub_exops
 
-    def calculate_b(self):
-        r"""Calculate B_mu = <mu|H|AP1roG>, implemented as
-        B_mu = sum_k <mu_k|H|AP1roG> over spin sub-excitations mu_k of mu.
+    @staticmethod
+    def _excite(sd, k, l, c, d):
+        r"""Apply a_c^+ a_k a_d^+ a_l (rightmost operator first) to a Slater determinant.
+
+        The determinant is obtained from `slater.excite` and the phase from`slater.sign_excite` 
+        (annihilators applied in the order k, l; creators in the order d, c).
+
+        Parameters
+        ----------
+        sd : int
+            Slater determinant
+        k, l, c, d : int
+            Spin-orbital indices (k, l: occupied in the reference; c, d: virtual).
+
+        Returns
+        -------
+        (phase, new_sd) : (int, int) or None
+            Phase (+1/-1) and resulting determinant, or None if the excitation vanishes.
         """
+        new_sd = slater.excite(sd, k, l, c, d)
+        if new_sd is None:
+            return None
+
+        return slater.sign_excite(sd, (k,l), (d, c)), new_sd
+
+    def _bra_dets(self, mu):
+        r"""Determinants (with phases and weights) of the biorthogonal bra
+
+        .. math::
+
+            \langle\tilde\mu| = \frac13\langle ij^{ab}| + \frac16\langle ij^{ba}|,
+            \qquad \langle ij^{ab}| = \langle\Phi_0|\hat E_{jb}\hat E_{ia}
+
+        Parameters
+        ----------
+        mu : 4-tuple of int
+            (i, j, a, b) spatial-orbital indices.
+
+        Returns
+        -------
+        bra : dict of int to float
+            Slater determinant -> coefficient (phase and weight included).
+        """
+        i, j, a, b = mu
+        bra = {}
+        for weight, exop in ((1.0 / 3.0, (i, j, a, b)), (1.0 / 6.0, (i, j, b, a))):
+            for sub_exop in self._generate_sub_exops(exop):
+                res = self._excite(self.ref_sd, *sub_exop)
+                if res is None:
+                    continue
+                phase, sd = res
+                bra[sd] = bra.get(sd, 0.0) + weight * phase
+        return {sd: coeff for sd, coeff in bra.items() if abs(coeff) > 1e-12}
+
+    def calculate_b(self):
+        r"""Calculate B_mu = <~mu|H|AP1roG> with the biorthogonal bra of eq. 11."""
         b = np.zeros(self.nparams)
         for ind_mu, mu in self.dict_ind_exops.items():
             b_mu = 0.0
-            for sub_mu_exop in self._generate_sub_exops(mu):
-                sub_exc_refsd = slater.excite(self.ref_sd, *sub_mu_exop)
-                if sub_exc_refsd is None:
-                    continue
-                b_mu += self.ham.integrate_sd_wfn(sub_exc_refsd, self.wfn)
+            for sd, coeff in self._bra_dets(mu).items():
+                b_mu += coeff * self.ham.integrate_sd_wfn(sd, self.wfn)
             b[ind_mu] = b_mu
         self.b_vector = b
 
@@ -207,13 +251,14 @@ class LCCD:
 
         .. math::
 
-            A_{\mu\nu} = \frac{1}{2}\Big[\sum_{m\in S}
-                \big(\sum_k \sum_l \langle \mu_k | \hat H | \tau_{\nu_l} m\rangle\big)
-                \langle m | AP1roG\rangle - \delta_{\mu\nu}\langle\Phi_0|\hat H|AP1roG\rangle\Big]
+            A_{\mu\nu} = \sum_{m\in S}
+                \Big(\sum_{k,l} \langle \tilde\mu | \hat H | \tau_{\nu_l} m\rangle\Big)
+                \langle m | AP1roG\rangle - \langle\tilde\mu|\tau_\nu|\Phi_0\rangle
+                \langle\Phi_0|\hat H|AP1roG\rangle
 
-        Fix applied: the sum over m in pspace is now correctly accumulated
-        (previously only the last m contributed) and the diagonal correction
-        is applied once per (mu, nu) pair after that sum, not per m.
+        The second term comes from tau_nu H|AP1roG>: since tau_nu raises the
+        excitation level by two, only |Phi_0> contributes. The factor 1/2 of the
+        paper is absent because every unique amplitude is stored once (see class doc).
         """
         a = np.zeros((self.nparams, self.nparams))
         const = self.ham.integrate_sd_wfn(self.ref_sd, self.wfn)
@@ -221,16 +266,26 @@ class LCCD:
         sub_exops_cache = {
             ind: self._generate_sub_exops(exop) for ind, exop in self.dict_ind_exops.items()
         }
+        bra_cache = {ind: self._bra_dets(exop) for ind, exop in self.dict_ind_exops.items()}
 
-        for ind_mu, mu in self.dict_ind_exops.items():
-            sub_mu_list = sub_exops_cache[ind_mu]
-            # Precompute mu-side excited reference determinants once.
-            mu_refsds = [slater.excite(self.ref_sd, *s) for s in sub_mu_list]
-            mu_refsds = [sd for sd in mu_refsds if sd is not None]
-            if not mu_refsds:
+        # <~mu|tau_nu|Phi0>
+        overlap = np.zeros((self.nparams, self.nparams))
+        for ind_nu, sub_nu_list in sub_exops_cache.items():
+            ket = {}
+            for sub_nu_exop in sub_nu_list:
+                res = self._excite(self.ref_sd, *sub_nu_exop)
+                if res is not None:
+                    ket[res[1]] = ket.get(res[1], 0.0) + res[0]
+            for ind_mu, bra in bra_cache.items():
+                overlap[ind_mu, ind_nu] = sum(c * ket[sd] for sd, c in bra.items() if sd in ket)
+        self.overlap_matrix = overlap
+
+        for ind_mu in self.dict_ind_exops:
+            mu_bra = list(bra_cache[ind_mu].items())
+            if not mu_bra:
                 continue
 
-            for ind_nu, nu in self.dict_ind_exops.items():
+            for ind_nu in self.dict_ind_exops:
                 sub_nu_list = sub_exops_cache[ind_nu]
 
                 a_mu_nu = 0.0
@@ -241,34 +296,32 @@ class LCCD:
 
                     term = 0.0
                     for sub_nu_exop in sub_nu_list:
-                        sub_exc_nu_m = slater.excite(m, *sub_nu_exop)
-                        if sub_exc_nu_m is None:
+                        res = self._excite(m, *sub_nu_exop)
+                        if res is None:
                             continue
-                        for sub_exc_mu_refsd in mu_refsds:
-                            term += self.ham.integrate_sd_sd(sub_exc_mu_refsd, sub_exc_nu_m)
+                        phase_nu, sub_exc_nu_m = res
+                        for sd_mu, coeff in mu_bra:
+                            term += phase_nu * coeff * self.ham.integrate_sd_sd(sd_mu, sub_exc_nu_m)
 
                     a_mu_nu += term * overlap_m
 
-                if ind_nu == ind_mu:
-                    a_mu_nu -= const
+                a_mu_nu -= overlap[ind_mu, ind_nu] * const
 
                 a[ind_mu, ind_nu] = a_mu_nu
 
-        self.a_matrix = 0.5 * a
+        self.a_matrix = a
 
-    def compute_correction(self):
+    def compute_correction(self, tol=1e-10, maxiter=500, restart=50):
         r"""Compute the LCCD correction to the energy.
 
-        The paper's energy formula sums over ALL (unrestricted) i,j,a,b:
+        Solves A t = -B with Jacobi-preconditioned GMRES and evaluates
 
         .. math::
 
             E_{corr} = \sum_{ijab} t_{ij}^{ab}(2\langle ij|ab\rangle - \langle ij|ba\rangle)
 
-        Since parameters here are stored only once per unordered pair
-        {(i,a),(j,b)} (using t_ij^ab = t_ji^ba), each stored amplitude must
-        contribute BOTH index orderings' integral terms to recover the full
-        (unrestricted) sum:
+        over all (unrestricted) i,j,a,b. Since each unique amplitude is stored once,
+        it contributes both index orderings:
 
         .. math::
 
@@ -276,20 +329,50 @@ class LCCD:
                 (2\langle ij|ab\rangle - \langle ij|ba\rangle)
               + (2\langle ji|ba\rangle - \langle ji|ab\rangle) \big]
 
+        Parameters
+        ----------
+        tol : float
+            Relative residual tolerance for GMRES.
+        maxiter : int
+            Maximum number of GMRES restart cycles.
+        restart : int
+            GMRES restart (Krylov subspace) size.
+
         Returns
         -------
         E_corr : float
             LCCD correction to the energy.
+
+        Raises
+        ------
+        RuntimeError
+            If GMRES does not converge.
         """
-        try:
-            amplitudes = np.linalg.solve(self.a_matrix, -self.b_vector)
-        except np.linalg.LinAlgError as err:
-            raise np.linalg.LinAlgError(
-                "A matrix is singular. This should not happen after "
-                "deduplicating parameters (Bug B/C fix); check that pspace "
-                "is complete and that the accumulation fix (Bug A) was "
-                "applied correctly."
-            ) from err
+        rhs = -self.b_vector
+        size = rhs.size
+        if size == 0 or np.linalg.norm(rhs) == 0.0:
+            amplitudes = np.zeros(size)
+        else:
+            a_matrix = self.a_matrix
+            diag = np.diag(a_matrix)
+            safe = np.where(np.abs(diag) > 1e-8, diag, 1.0)
+            kwargs = {
+                "M": LinearOperator((size, size), matvec=lambda x: x / safe, dtype=float),
+                "restart": restart,
+                "maxiter": maxiter,
+                "atol": 0.0,
+            }
+            kwargs["rtol" if "rtol" in inspect.signature(gmres).parameters else "tol"] = tol
+            amplitudes, info = gmres(
+                LinearOperator((size, size), matvec=lambda x: a_matrix @ x, dtype=float),
+                rhs,
+                **kwargs,
+            )
+            if info != 0:
+                raise RuntimeError(
+                    "LCCD linear solver (GMRES) did not converge (info={}).".format(info)
+                )
+            self.residual = np.linalg.norm(a_matrix @ amplitudes - rhs) / np.linalg.norm(rhs)
 
         self.amplitudes = amplitudes
 
@@ -303,32 +386,19 @@ class LCCD:
         return E_corr
 
     def test_biorthogonality(self, atol=1e-8):
-        r"""Diagnostic check: verifies <mu|nu> == delta_mu_nu for the bra
-        actually implemented by _generate_sub_exops, i.e. checks whether the
-        diagonal simplification used in calculate_a is actually justified
-        for this system. Run this on a small test system (e.g. H4) before
-        trusting production results.
+        r"""Diagnostic: checks <~mu|tau_nu|Phi0> == delta_mu_nu (paper eq. 12) for the
+        bra and phases actually used, i.e. that the disconnected term in A is consistent.
 
         Returns
         -------
         max_off_diag : float
-            Largest |<mu|nu>| for mu != nu (should be ~0).
+            Largest |<~mu|tau_nu|Phi0>| for mu != nu (should be ~0).
         max_diag_error : float
-            Largest |<mu|mu> - 1| (should be ~0).
+            Largest |<~mu|tau_mu|Phi0> - 1| (should be ~0).
         """
-        overlap = np.zeros((self.nparams, self.nparams))
-        sub_exops_cache = {
-            ind: self._generate_sub_exops(exop) for ind, exop in self.dict_ind_exops.items()
-        }
-        for ind_mu, sub_mu_list in sub_exops_cache.items():
-            mu_dets = {slater.excite(self.ref_sd, *s) for s in sub_mu_list}
-            mu_dets.discard(None)
-            for ind_nu, sub_nu_list in sub_exops_cache.items():
-                nu_dets = {slater.excite(self.ref_sd, *s) for s in sub_nu_list}
-                nu_dets.discard(None)
-                overlap[ind_mu, ind_nu] = len(mu_dets & nu_dets)
-
+        overlap = self.overlap_matrix
         diag = np.diag(overlap)
         off_diag = overlap - np.diag(diag)
         return np.max(np.abs(off_diag)), np.max(np.abs(diag - 1))
+
 
