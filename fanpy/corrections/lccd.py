@@ -2,10 +2,10 @@
 
 import inspect
 import numpy as np
+from scipy.sparse.linalg import LinearOperator, gmres
 
 from fanpy.wfn.geminal.ap1rog import AP1roG
 from fanpy.tools import slater
-from scipy.sparse.linalg import LinearOperator, gmres
 
 
 class LCCD:
