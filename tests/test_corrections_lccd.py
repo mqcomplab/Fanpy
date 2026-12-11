@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from fanpy.corrections.lccd import LCCD
+from fanpy.corrections.lccd.lccd_pccd import LCCDpCCD
 from fanpy.tools.sd_list import sd_list
 from interface_utils import FakeHamiltonian, FakePCCD, FakeWavefunction
 
@@ -15,7 +15,7 @@ def make_lccd():
     2 electrons in 3 spatial orbitals: orbital 0 is occupied, 1 and 2 are virtual.
     The only excitation is (i, j, a, b) = (0, 0, 1, 2).
     """
-    lccd = LCCD.__new__(LCCD)
+    lccd = LCCDpCCD.__new__(LCCDpCCD)
     lccd.ref_sd = 0b001001  # read right to left: alpha 0,1,2 then beta 0,1,2
     lccd.nspatial = 3
     lccd.generate_exops()
@@ -27,13 +27,13 @@ def test_init_type_check():
     wfn = FakeWavefunction(4, 8, np.random.rand(5))
     ham = FakeHamiltonian(np.random.rand(4, 4), np.random.rand(4, 4, 4, 4))
     with pytest.raises(TypeError):
-        LCCD(wfn, ham, sd_list(4, 8, spin=0))
+        LCCDpCCD(wfn, ham, sd_list(4, 8, spin=0))
 
 
 def test_init():
     wfn = FakePCCD(4, 8)
     ham = FakeHamiltonian(np.random.rand(4, 4), np.random.rand(4, 4, 4, 4))
-    lccd = LCCD(wfn, ham, sd_list(4, 8, spin=0))
+    lccd = LCCDpCCD(wfn, ham, sd_list(4, 8, spin=0))
     n = len(lccd.dict_ind_exops)
     assert lccd.a_matrix.shape == (n, n)
     assert len(lccd.b_vector) == n
@@ -42,11 +42,11 @@ def test_init():
 def test_init_calls_setup_steps(monkeypatch):
     calls = []
     # replace the three methods with ones that only write down their name
-    monkeypatch.setattr(LCCD, "generate_exops", lambda self: calls.append("exops"))
-    monkeypatch.setattr(LCCD, "calculate_b", lambda self: calls.append("b"))
-    monkeypatch.setattr(LCCD, "calculate_a", lambda self: calls.append("a"))
+    monkeypatch.setattr(LCCDpCCD, "generate_exops", lambda self: calls.append("exops"))
+    monkeypatch.setattr(LCCDpCCD, "calculate_b", lambda self: calls.append("b"))
+    monkeypatch.setattr(LCCDpCCD, "calculate_a", lambda self: calls.append("a"))
 
-    LCCD(FakePCCD(4, 8), None, None)
+    LCCDpCCD(FakePCCD(4, 8), None, None)
 
     assert calls == ["exops", "b", "a"]
 
@@ -73,8 +73,8 @@ def test_sub_exops_removes_pair_excitations():
 
 def test_swapping_virtuals_only_changes_phase():
     ref_sd = 0b00110011  # 4 spatial orbitals, orbitals 0 and 1 doubly occupied
-    phase_ab, sd_ab = LCCD._excite(ref_sd, 0, 1, 2, 3)
-    phase_ba, sd_ba = LCCD._excite(ref_sd, 0, 1, 3, 2)
+    phase_ab, sd_ab = LCCDpCCD._excite(ref_sd, 0, 1, 2, 3)
+    phase_ba, sd_ba = LCCDpCCD._excite(ref_sd, 0, 1, 3, 2)
     assert sd_ab == sd_ba
     assert phase_ab == -phase_ba
 
@@ -159,7 +159,7 @@ def test_compute_correction_calls_gmres_correctly(monkeypatch):
         seen.update(b=b, rtol=rtol, maxiter=kwargs["maxiter"], restart=kwargs["restart"])
         return np.array([-2.0]), 0  # (solution, 0 means success)
 
-    monkeypatch.setattr("fanpy.corrections.lccd.gmres", fake_gmres)
+    monkeypatch.setattr("fanpy.corrections.lccd.base.gmres", fake_gmres)
 
     make_solvable_lccd().compute_correction(tol=0.1, maxiter=3, restart=4)
 
@@ -171,7 +171,7 @@ def test_compute_correction_raises_if_not_converged(monkeypatch):
     def failing_gmres(A, b, rtol=None, **kwargs):
         return b, 1  # non-zero means failure
 
-    monkeypatch.setattr("fanpy.corrections.lccd.gmres", failing_gmres)
+    monkeypatch.setattr("fanpy.corrections.lccd.base.gmres", failing_gmres)
 
     with pytest.raises(RuntimeError):
         make_solvable_lccd().compute_correction()
