@@ -101,7 +101,7 @@ class BaseLCCD(ABC):
         self.ham = ham
         self.pspace = pspace
 
-        self.ref_sd = wfn.ref_sd
+        
         self.nspatial = wfn.nspatial
         self.nspin = wfn.nspin
 

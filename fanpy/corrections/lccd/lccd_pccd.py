@@ -26,6 +26,7 @@ class LCCDpCCD(BaseLCCD):
 
         if not isinstance(wfn, AP1roG):
             raise TypeError("The LCCDpCCD class needs to be used with fanpy.wfn.geminals.ap1rog class")
+        self.ref_sd = wfn.ref_sd
         super().__init__(wfn, ham, pspace)
 
     def generate_exops(self):
