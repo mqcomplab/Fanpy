@@ -7,6 +7,7 @@ import numpy as np
 
 from fanpy.eqn.projected import BaseSchrodinger
 from fanpy.wfn.cc.standard_cc import StandardCC
+from fanpy.wfn.geminal.ap1rog import AP1roG
 from fanpy.wfn.base import BaseWavefunction
 from fanpy.ham.base import BaseHamiltonian
 
@@ -18,6 +19,10 @@ class FakeSchrodinger(BaseSchrodinger):
         super().__init__(wfn, ham)
     def objective(self, params):
         return 3.08
+
+class FakePCCD(AP1roG):
+    def _olp(self, sd):
+        return 1
 
 class FakeCC(StandardCC):
     """fake CC wavefunction for testing purposes
