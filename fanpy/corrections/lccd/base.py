@@ -1,14 +1,14 @@
 # LCCD implementation for AP1roG following Boguslawski & Ayers (2015): 10.1021/acs.jctc.5b00776.
 
 import inspect
+from abc import ABC, abstractmethod
 import numpy as np
 from scipy.sparse.linalg import LinearOperator, gmres
 
-from fanpy.wfn.geminal.ap1rog import AP1roG
 from fanpy.tools import slater
 
 
-class LCCD:
+class BaseLCCD(ABC):
     r"""Linearized Coupled Cluster Doubles correction on top of AP1roG.
 
     .. math::
@@ -95,14 +95,7 @@ class LCCD:
             Hamiltonian that defines the system under study.
         pspace : list of int
             Projection space (list of Slater determinants).
-
-        Raises
-        ------
-        TypeError
-            If wavefunction is not an instance (or child) of AP1roG.
         """
-        if not isinstance(wfn, AP1roG):
-            raise TypeError("Current LCCD implementation only supports AP1roG.")
 
         self.wfn = wfn
         self.ham = ham
@@ -116,6 +109,7 @@ class LCCD:
         self.calculate_b()
         self.calculate_a()
 
+    @abstractmethod
     def generate_exops(self):
         r"""Generate the unique double-excitation operators.
 
@@ -124,24 +118,9 @@ class LCCD:
         would be the forbidden pair excitation t_ii^aa). This enforces
         t_ij^ab = t_ji^ba automatically by only ever storing one of the two.
         """
-        alpha_indices, _ = slater.split_spin(self.ref_sd, self.nspatial)
-        occ_alpha_indices = slater.occ_indices(alpha_indices)
-        vir_alpha_indices = slater.vir_indices(alpha_indices, self.nspatial)
+        pass
 
-        occ_virt_pairs = [(i, a) for i in occ_alpha_indices for a in vir_alpha_indices]
-
-        dict_exops_ind = {}
-        param_ind = 0
-        for idx_p, (i, a) in enumerate(occ_virt_pairs):
-            for idx_q in range(idx_p + 1, len(occ_virt_pairs)):
-                j, b = occ_virt_pairs[idx_q]
-                dict_exops_ind[(i, j, a, b)] = param_ind
-                param_ind += 1
-
-        self.dict_exops_ind = dict_exops_ind
-        self.dict_ind_exops = {ind: exop for exop, ind in dict_exops_ind.items()}
-        self.nparams = len(self.dict_exops_ind)
-
+    @abstractmethod
     def _generate_sub_exops(self, mu):
         r"""Generate the spin sub-excitations of a spatial-orbital excitation
         mu = (i,j,a,b), corresponding to
@@ -166,21 +145,7 @@ class LCCD:
         sub_exops : list of 4-tuple of int
             Sub-excitations in spin-orbital indices.
         """
-        i, j, a, b = mu
-        candidates = [
-            (i, j, a, b),
-            (i, j + self.nspatial, a, b + self.nspatial),
-            (i + self.nspatial, j, a + self.nspatial, b),
-            (i + self.nspatial, j + self.nspatial, a + self.nspatial, b + self.nspatial),
-        ]
-        sub_exops = []
-        for k, l, c, d in candidates:
-            if k == l + self.nspatial and c == d + self.nspatial:
-                continue
-            if l == k + self.nspatial and d == c + self.nspatial:
-                continue
-            sub_exops.append((k, l, c, d))
-        return sub_exops
+        pass
 
     @staticmethod
     def _excite(sd, k, l, c, d):
